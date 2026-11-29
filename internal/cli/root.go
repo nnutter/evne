@@ -7,6 +7,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/nnutter/evne/internal/cli/add"
+	"github.com/nnutter/evne/internal/cli/diff"
 	"github.com/nnutter/evne/internal/cli/sync"
 )
 
@@ -24,6 +25,7 @@ func New(version string) *cobra.Command {
 		},
 	}
 	root.AddCommand(add.NewCommand())
+	root.AddCommand(diff.NewCommand())
 	root.AddCommand(sync.NewCommand())
 	return root
 }
