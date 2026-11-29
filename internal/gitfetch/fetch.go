@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path"
 	"slices"
@@ -20,10 +21,18 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v6/plumbing/transport"
+	xhttp "github.com/go-git/go-git/v6/plumbing/transport/http"
 	"github.com/go-git/go-git/v6/storage/memory"
 )
 
 const uploadPackCommand = "git-upload-pack"
+
+var (
+	// ErrUnauthorized indicates the remote rejected authentication (HTTP 401).
+	ErrUnauthorized = errors.New("401 Unauthorized")
+	// ErrForbidden indicates the remote denied access (HTTP 403).
+	ErrForbidden = errors.New("403 Forbidden")
+)
 
 // FetchOptions configures which repository, revision, and skill paths to fetch.
 type FetchOptions struct {
@@ -57,6 +66,17 @@ type Skill struct {
 // inside those folders. Otherwise it falls back to a shallow 1-commit in-memory
 // fetch.
 func Fetch(ctx context.Context, opts FetchOptions) ([]Skill, error) {
+	skills, err := fetch(ctx, opts)
+	if err != nil {
+		if authErr := classifyAuthError(err); authErr != nil {
+			return nil, authErr
+		}
+		return nil, err
+	}
+	return skills, nil
+}
+
+func fetch(ctx context.Context, opts FetchOptions) ([]Skill, error) {
 	if opts.URL == "" {
 		return nil, errors.New("repository URL cannot be empty")
 	}
@@ -89,6 +109,24 @@ func Fetch(ctx context.Context, opts FetchOptions) ([]Skill, error) {
 	}
 
 	return materializeSkills(storer, commitHash, discovered)
+}
+
+func classifyAuthError(err error) error {
+	if errors.Is(err, transport.ErrAuthenticationRequired) {
+		return ErrUnauthorized
+	}
+	if errors.Is(err, transport.ErrAuthorizationFailed) {
+		return ErrForbidden
+	}
+	if httpErr, ok := errors.AsType[*xhttp.Err](err); ok {
+		switch httpErr.Status {
+		case http.StatusUnauthorized:
+			return ErrUnauthorized
+		case http.StatusForbidden:
+			return ErrForbidden
+		}
+	}
+	return nil
 }
 
 func resolveCommitHash(ctx context.Context, session transport.Session, ref, commit string) (plumbing.Hash, error) {

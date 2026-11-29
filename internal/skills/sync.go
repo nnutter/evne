@@ -299,7 +299,7 @@ func updateBatch(
 		}
 		*syncErrors = append(*syncErrors, SyncError{
 			Target: batchSourceLabel(batch),
-			Err:    fmt.Errorf("fetch skills from %q: %w", batch.key.url, err),
+			Err:    formatBatchFetchError(batch.key.url, err),
 		})
 		return false, nil
 	}
@@ -684,7 +684,7 @@ func restoreGroup(
 		}
 		*syncErrors = append(*syncErrors, SyncError{
 			Target: batchSourceLabel(batch),
-			Err:    fmt.Errorf("fetch skills from %q: %w", batch.key.url, err),
+			Err:    formatBatchFetchError(batch.key.url, err),
 		})
 		return false, nil
 	}
@@ -731,6 +731,13 @@ func batchSourceLabel(batch restoreGroupBatch) string {
 		return cmp.Or(batch.targets[0].entry.Source, batch.key.url)
 	}
 	return batch.key.url
+}
+
+func formatBatchFetchError(sourceURL string, err error) error {
+	if errors.Is(err, gitfetch.ErrUnauthorized) || errors.Is(err, gitfetch.ErrForbidden) {
+		return err
+	}
+	return fmt.Errorf("fetch skills from %q: %w", sourceURL, err)
 }
 
 func collectExplicitSkillPaths(targets []restoreTarget) []string {

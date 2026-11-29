@@ -2,6 +2,8 @@ package sync_test
 
 import (
 	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/nnutter/evne/internal/cli"
+	"github.com/nnutter/evne/internal/lockfile"
 )
 
 func TestSyncCommandRejectsArgs(t *testing.T) {
@@ -185,6 +188,64 @@ func TestSyncCommandContinuesPastFailingSource(t *testing.T) {
 	assert.Contains(t, stdout.String(), "would update healthy (")
 	assert.Contains(t, stderr.String(), "sync failed")
 	assert.Contains(t, stderr.String(), badBareDir)
+}
+
+func TestSyncCommandSimplifiesAuthErrors(t *testing.T) {
+	home := t.TempDir()
+	stateHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/unauth.git"):
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("Repository not found."))
+		case strings.HasPrefix(r.URL.Path, "/forbid.git"):
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("Access denied."))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	lockPath, err := lockfile.DefaultPath()
+	require.NoError(t, err)
+	require.NoError(t, lockfile.Write(lockPath, lockfile.File{
+		Version: lockfile.CurrentVersion,
+		Skills: map[string]lockfile.Entry{
+			"private-one": {
+				Source:     "org/private-one",
+				SourceType: "github",
+				SourceURL:  srv.URL + "/unauth.git",
+			},
+			"private-two": {
+				Source:     "org/private-two",
+				SourceType: "github",
+				SourceURL:  srv.URL + "/forbid.git",
+			},
+		},
+	}))
+
+	var stdout, stderr bytes.Buffer
+	syncCmd := cli.New("v0.1.0")
+	syncCmd.SetOut(&stdout)
+	syncCmd.SetErr(&stderr)
+	syncCmd.SetArgs([]string{"sync", "--update", "--dry-run"})
+
+	err = syncCmd.ExecuteContext(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "2 error")
+
+	gotErr := stderr.String()
+	assert.Contains(t, gotErr, "org/private-one")
+	assert.Contains(t, gotErr, "401 Unauthorized")
+	assert.Contains(t, gotErr, "org/private-two")
+	assert.Contains(t, gotErr, "403 Forbidden")
+	assert.NotContains(t, gotErr, "unexpected requesting")
+	assert.NotContains(t, gotErr, "fetch skills from")
 }
 
 func initRepoWithSkill(t *testing.T, name, content string) (string, string) {
