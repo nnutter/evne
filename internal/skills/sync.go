@@ -1,0 +1,792 @@
+package skills
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/nnutter/evne/internal/gitfetch"
+	"github.com/nnutter/evne/internal/lockfile"
+	"github.com/nnutter/evne/internal/source"
+	"github.com/nnutter/evne/internal/treehash"
+)
+
+// SyncStatus describes the reconciliation outcome for a skill.
+type SyncStatus string
+
+const (
+	// StatusOK indicates the skill on disk matches its expected contents.
+	StatusOK SyncStatus = "ok"
+	// StatusRestored indicates the skill was missing or drifted and was restored.
+	StatusRestored SyncStatus = "restored"
+	// StatusNeedsRestore indicates the skill would be restored if DryRun were false.
+	StatusNeedsRestore SyncStatus = "needs-restore"
+	// StatusUpdated indicates the skill was updated to the latest source revision.
+	StatusUpdated SyncStatus = "updated"
+	// StatusNeedsUpdate indicates the skill would be updated if DryRun were false.
+	StatusNeedsUpdate SyncStatus = "needs-update"
+	// StatusInstalled indicates a newly discovered skill from a source was installed.
+	StatusInstalled SyncStatus = "installed"
+	// StatusNewAvailable indicates a newly discovered skill is available under DryRun.
+	StatusNewAvailable SyncStatus = "new-available"
+
+	shortCommitLen = 7
+)
+
+// SyncOptions configures Sync behavior.
+type SyncOptions struct {
+	DryRun          bool
+	Update          bool
+	Discover        bool
+	AddDiscovered   []string
+	Filter          FilterOptions
+	SelectNewSkills func(source string, names []string) ([]string, error)
+}
+
+// SyncSkillResult reports the sync outcome for a single skill.
+type SyncSkillResult struct {
+	Name   string
+	Status SyncStatus
+	Reason string
+}
+
+// SyncError records a non-fatal error encountered for a source or skill during Sync.
+type SyncError struct {
+	Target string
+	Err    error
+}
+
+// SyncReport summarizes a Sync run.
+type SyncReport struct {
+	Skills    []SyncSkillResult
+	Untracked []string
+	Errors    []SyncError
+}
+
+type restoreTarget struct {
+	name   string
+	entry  lockfile.Entry
+	reason string
+}
+
+type fetchGroupKey struct {
+	url    string
+	ref    string
+	commit string
+}
+
+type restoreGroupBatch struct {
+	key     fetchGroupKey
+	targets []restoreTarget
+}
+
+// Sync verifies selected skills recorded in paths.LockPath against their
+// on-disk contents in paths.SkillsDir. When opts.Update is true, Sync fetches
+// the latest revision from each source. When opts.Discover is true (or a source
+// matches opts.AddDiscovered), Sync also discovers uninstalled skills in those
+// sources and installs auto-accepted or selected ones via opts.SelectNewSkills.
+// Directories in paths.SkillsDir that are not in the lock file are reported in
+// SyncReport.Untracked when unscoped.
+func Sync(ctx context.Context, paths Paths, opts SyncOptions) (SyncReport, error) {
+	if err := validateSyncOptions(opts); err != nil {
+		return SyncReport{}, err
+	}
+
+	lock, err := lockfile.Read(paths.LockPath)
+	if err != nil {
+		return SyncReport{}, err
+	}
+
+	selected, err := FilterLocked(lock.Skills, opts.Filter)
+	if err != nil {
+		return SyncReport{}, err
+	}
+
+	resultsByName := make(map[string]SyncSkillResult, len(selected))
+	var syncErrors []SyncError
+	if opts.Update {
+		if err := syncWithUpdates(ctx, paths, &lock, selected, opts, resultsByName, &syncErrors); err != nil {
+			return SyncReport{}, err
+		}
+	} else {
+		if err := syncLocked(ctx, paths, &lock, selected, opts, resultsByName, &syncErrors); err != nil {
+			return SyncReport{}, err
+		}
+	}
+
+	var untracked []string
+	if !opts.Filter.IsScoped() {
+		untracked, err = findUntrackedDirs(paths.SkillsDir, lock.Skills)
+		if err != nil {
+			return SyncReport{}, err
+		}
+	}
+
+	results := make([]SyncSkillResult, 0, len(resultsByName))
+	for _, name := range slices.Sorted(maps.Keys(resultsByName)) {
+		results = append(results, resultsByName[name])
+	}
+	return SyncReport{
+		Skills:    results,
+		Untracked: untracked,
+		Errors:    syncErrors,
+	}, nil
+}
+
+func syncLocked(
+	ctx context.Context,
+	paths Paths,
+	lock *lockfile.File,
+	selected map[string]lockfile.Entry,
+	opts SyncOptions,
+	resultsByName map[string]SyncSkillResult,
+	syncErrors *[]SyncError,
+) error {
+	var toRestore []restoreTarget
+	for _, name := range slices.Sorted(maps.Keys(selected)) {
+		entry := selected[name]
+		reason, err := checkSkillOnDisk(paths.SkillsDir, name, entry)
+		if err != nil {
+			return err
+		}
+		if reason == "" {
+			resultsByName[name] = SyncSkillResult{Name: name, Status: StatusOK}
+			continue
+		}
+		toRestore = append(toRestore, restoreTarget{
+			name:   name,
+			entry:  entry,
+			reason: reason,
+		})
+	}
+	return applyOrPlanRestores(ctx, paths, lock, toRestore, opts, resultsByName, syncErrors)
+}
+
+func syncWithUpdates(
+	ctx context.Context,
+	paths Paths,
+	lock *lockfile.File,
+	selected map[string]lockfile.Entry,
+	opts SyncOptions,
+	resultsByName map[string]SyncSkillResult,
+	syncErrors *[]SyncError,
+) error {
+	targets := make([]restoreTarget, 0, len(selected))
+	for _, name := range slices.Sorted(maps.Keys(selected)) {
+		targets = append(targets, restoreTarget{
+			name:  name,
+			entry: selected[name],
+		})
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	batches := groupUpdateTargets(targets)
+	now := time.Now().UTC()
+	lockUpdated := false
+	allowDiscover := len(opts.Filter.Skills) == 0
+
+	for _, batch := range batches {
+		autoAdd := shouldAutoAddBatch(allowDiscover, batch, opts.AddDiscovered)
+		discoverBatch := shouldDiscoverBatch(allowDiscover, opts.Discover, autoAdd)
+		updated, err := updateBatch(ctx, paths.SkillsDir, lock, batch, opts, discoverBatch, autoAdd, now, resultsByName, syncErrors)
+		if err != nil {
+			return err
+		}
+		if updated {
+			lockUpdated = true
+		}
+	}
+
+	if lockUpdated {
+		return lockfile.Write(paths.LockPath, *lock)
+	}
+	return nil
+}
+
+func validateSyncOptions(opts SyncOptions) error {
+	if opts.Update {
+		return nil
+	}
+	if opts.Discover {
+		return errors.New("--discover and --add-discovered require --update")
+	}
+	if len(opts.AddDiscovered) > 0 {
+		return errors.New("--discover and --add-discovered require --update")
+	}
+	return nil
+}
+
+func shouldAutoAddBatch(allowDiscover bool, batch restoreGroupBatch, rawSources []string) bool {
+	if !allowDiscover {
+		return false
+	}
+	return batchMatchesSources(batch, rawSources)
+}
+
+func shouldDiscoverBatch(allowDiscover, discover, autoAdd bool) bool {
+	if !allowDiscover {
+		return false
+	}
+	if discover {
+		return true
+	}
+	return autoAdd
+}
+
+func batchMatchesSources(batch restoreGroupBatch, rawSources []string) bool {
+	if len(batch.targets) == 0 {
+		return false
+	}
+	if len(rawSources) == 0 {
+		return false
+	}
+	entry := batch.targets[0].entry
+	for _, raw := range rawSources {
+		query := strings.TrimSpace(raw)
+		parsed, err := source.Parse(query)
+		if entryMatchesSource(entry, query, parsed, err == nil) {
+			return true
+		}
+	}
+	return false
+}
+
+func groupUpdateTargets(targets []restoreTarget) []restoreGroupBatch {
+	byKey := make(map[fetchGroupKey][]restoreTarget)
+	for _, t := range targets {
+		key := fetchGroupKey{
+			url: t.entry.SourceURL,
+			ref: t.entry.Ref,
+		}
+		byKey[key] = append(byKey[key], t)
+	}
+	return sortedBatches(byKey)
+}
+
+func updateBatch(
+	ctx context.Context,
+	skillsDir string,
+	lock *lockfile.File,
+	batch restoreGroupBatch,
+	opts SyncOptions,
+	discoverNew bool,
+	autoAdd bool,
+	now time.Time,
+	results map[string]SyncSkillResult,
+	syncErrors *[]SyncError,
+) (bool, error) {
+	var skillPaths []string
+	if !discoverNew {
+		skillPaths = collectExplicitSkillPaths(batch.targets)
+	}
+	fetched, err := gitfetch.Fetch(ctx, gitfetch.FetchOptions{
+		URL:        batch.key.url,
+		Ref:        batch.key.ref,
+		SkillPaths: skillPaths,
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		*syncErrors = append(*syncErrors, SyncError{
+			Target: batchSourceLabel(batch),
+			Err:    fmt.Errorf("fetch skills from %q: %w", batch.key.url, err),
+		})
+		return false, nil
+	}
+
+	lockUpdated := false
+	for _, target := range batch.targets {
+		updated, err := applyUpdateTarget(skillsDir, lock, target, fetched, opts.DryRun, now, results)
+		if err != nil {
+			*syncErrors = append(*syncErrors, SyncError{
+				Target: target.name,
+				Err:    err,
+			})
+			continue
+		}
+		if updated {
+			lockUpdated = true
+		}
+	}
+
+	if discoverNew {
+		installedNew, err := handleNewSourceSkills(skillsDir, lock, batch, fetched, opts, autoAdd, now, results)
+		if err != nil {
+			return lockUpdated, err
+		}
+		if installedNew {
+			lockUpdated = true
+		}
+	}
+	return lockUpdated, nil
+}
+
+func applyUpdateTarget(
+	skillsDir string,
+	lock *lockfile.File,
+	target restoreTarget,
+	fetched []gitfetch.Skill,
+	dryRun bool,
+	now time.Time,
+	results map[string]SyncSkillResult,
+) (bool, error) {
+	sk, ok := matchFetchedSkill(target.name, target.entry, fetched)
+	if !ok {
+		return false, fmt.Errorf("skill %q not found in %q", target.name, target.entry.SourceURL)
+	}
+	diskReason, err := checkSkillOnDisk(skillsDir, target.name, target.entry)
+	if err != nil {
+		return false, err
+	}
+
+	if sk.FolderHash != target.entry.SkillFolderHash {
+		reason := formatUpdateReason(target.entry.Commit, sk.Commit)
+		if dryRun {
+			results[target.name] = SyncSkillResult{
+				Name:   target.name,
+				Status: StatusNeedsUpdate,
+				Reason: reason,
+			}
+			return false, nil
+		}
+		return installUpdatedSkill(skillsDir, lock, target, sk, StatusUpdated, reason, now, results)
+	}
+
+	if diskReason != "" {
+		if dryRun {
+			results[target.name] = SyncSkillResult{
+				Name:   target.name,
+				Status: StatusNeedsRestore,
+				Reason: diskReason,
+			}
+			return false, nil
+		}
+		return installUpdatedSkill(skillsDir, lock, target, sk, StatusRestored, diskReason, now, results)
+	}
+
+	results[target.name] = SyncSkillResult{Name: target.name, Status: StatusOK}
+	return false, nil
+}
+
+func installUpdatedSkill(
+	skillsDir string,
+	lock *lockfile.File,
+	target restoreTarget,
+	sk gitfetch.Skill,
+	status SyncStatus,
+	reason string,
+	now time.Time,
+	results map[string]SyncSkillResult,
+) (bool, error) {
+	sk.Name = target.name
+	if _, err := installSkill(skillsDir, sk); err != nil {
+		return false, fmt.Errorf("update skill %q: %w", target.name, err)
+	}
+	entry := target.entry
+	entry.SkillFolderHash = sk.FolderHash
+	entry.Commit = sk.Commit
+	if entry.SkillPath == "" {
+		entry.SkillPath = sk.SkillPath
+	}
+	lockfile.Upsert(lock, target.name, entry, now)
+	results[target.name] = SyncSkillResult{
+		Name:   target.name,
+		Status: status,
+		Reason: reason,
+	}
+	return true, nil
+}
+
+func handleNewSourceSkills(
+	skillsDir string,
+	lock *lockfile.File,
+	batch restoreGroupBatch,
+	fetched []gitfetch.Skill,
+	opts SyncOptions,
+	autoAdd bool,
+	now time.Time,
+	results map[string]SyncSkillResult,
+) (bool, error) {
+	candidates := newSkillsForSource(lock.Skills, batch.key.url, fetched)
+	if len(candidates) == 0 {
+		return false, nil
+	}
+
+	template := batch.targets[0].entry
+	sourceLabel := cmp.Or(template.Source, template.SourceURL)
+
+	if opts.DryRun {
+		for _, sk := range candidates {
+			results[sk.Name] = SyncSkillResult{
+				Name:   sk.Name,
+				Status: StatusNewAvailable,
+				Reason: sourceLabel,
+			}
+		}
+		return false, nil
+	}
+
+	chosen, err := chooseNewSkills(sourceLabel, candidates, autoAdd, opts.SelectNewSkills)
+	if err != nil {
+		return false, err
+	}
+
+	lockUpdated := false
+	for _, sk := range chosen {
+		if _, err := installSkill(skillsDir, sk); err != nil {
+			return lockUpdated, fmt.Errorf("install new skill %q: %w", sk.Name, err)
+		}
+		lockfile.Upsert(lock, sk.Name, lockfile.Entry{
+			Source:          template.Source,
+			SourceType:      template.SourceType,
+			SourceURL:       template.SourceURL,
+			Ref:             template.Ref,
+			Commit:          sk.Commit,
+			SkillPath:       sk.SkillPath,
+			SkillFolderHash: sk.FolderHash,
+		}, now)
+		results[sk.Name] = SyncSkillResult{
+			Name:   sk.Name,
+			Status: StatusInstalled,
+			Reason: sourceLabel,
+		}
+		lockUpdated = true
+	}
+	return lockUpdated, nil
+}
+
+func newSkillsForSource(locked map[string]lockfile.Entry, sourceURL string, fetched []gitfetch.Skill) []gitfetch.Skill {
+	var candidates []gitfetch.Skill
+	for _, sk := range fetched {
+		if !isSkillLockedForSource(locked, sourceURL, sk) {
+			candidates = append(candidates, sk)
+		}
+	}
+	return candidates
+}
+
+func chooseNewSkills(
+	sourceLabel string,
+	candidates []gitfetch.Skill,
+	autoAdd bool,
+	selectFn func(source string, names []string) ([]string, error),
+) ([]gitfetch.Skill, error) {
+	if autoAdd {
+		return candidates, nil
+	}
+	if selectFn == nil {
+		return nil, nil
+	}
+
+	names := make([]string, 0, len(candidates))
+	for _, sk := range candidates {
+		names = append(names, sk.Name)
+	}
+	selectedNames, err := selectFn(sourceLabel, names)
+	if err != nil {
+		return nil, err
+	}
+	if len(selectedNames) == 0 {
+		return nil, nil
+	}
+
+	var chosen []gitfetch.Skill
+	for _, sk := range candidates {
+		if slices.Contains(selectedNames, sk.Name) {
+			chosen = append(chosen, sk)
+		}
+	}
+	return chosen, nil
+}
+
+func isSkillLockedForSource(locked map[string]lockfile.Entry, sourceURL string, sk gitfetch.Skill) bool {
+	if _, ok := locked[sk.Name]; ok {
+		return true
+	}
+	for _, entry := range locked {
+		if entry.SourceURL != sourceURL {
+			continue
+		}
+		if entry.SkillPath == "" {
+			continue
+		}
+		if entry.SkillPath == sk.SkillPath {
+			return true
+		}
+	}
+	return false
+}
+
+func formatUpdateReason(oldCommit, newCommit string) string {
+	oldShort := shortCommit(oldCommit)
+	newShort := shortCommit(newCommit)
+	if oldShort == "" {
+		return "updated"
+	}
+	if newShort == "" {
+		return "updated"
+	}
+	return oldShort + " -> " + newShort
+}
+
+func shortCommit(commit string) string {
+	if len(commit) <= shortCommitLen {
+		return commit
+	}
+	return commit[:shortCommitLen]
+}
+
+func applyOrPlanRestores(
+	ctx context.Context,
+	paths Paths,
+	lock *lockfile.File,
+	toRestore []restoreTarget,
+	opts SyncOptions,
+	resultsByName map[string]SyncSkillResult,
+	syncErrors *[]SyncError,
+) error {
+	if opts.DryRun {
+		for _, target := range toRestore {
+			resultsByName[target.name] = SyncSkillResult{
+				Name:   target.name,
+				Status: StatusNeedsRestore,
+				Reason: target.reason,
+			}
+		}
+		return nil
+	}
+
+	lockUpdated, err := restoreTargets(ctx, paths.SkillsDir, lock, toRestore, resultsByName, syncErrors)
+	if err != nil {
+		return err
+	}
+	if lockUpdated {
+		return lockfile.Write(paths.LockPath, *lock)
+	}
+	return nil
+}
+
+func checkSkillOnDisk(skillsDir, name string, entry lockfile.Entry) (string, error) {
+	if err := validateSkillName(name); err != nil {
+		return "", err
+	}
+	dir := filepath.Join(skillsDir, name)
+	info, err := os.Stat(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "missing", nil
+		}
+		return "", fmt.Errorf("stat skill directory %q: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return "not a directory", nil
+	}
+	if entry.SkillFolderHash == "" {
+		return "unhashed", nil
+	}
+	diskHash, err := treehash.HashDir(dir)
+	if err != nil {
+		return "", fmt.Errorf("hash skill directory %q: %w", dir, err)
+	}
+	if diskHash != entry.SkillFolderHash {
+		return "drifted", nil
+	}
+	return "", nil
+}
+
+func restoreTargets(
+	ctx context.Context,
+	skillsDir string,
+	lock *lockfile.File,
+	targets []restoreTarget,
+	results map[string]SyncSkillResult,
+	syncErrors *[]SyncError,
+) (bool, error) {
+	if len(targets) == 0 {
+		return false, nil
+	}
+
+	groups := groupRestoreTargets(targets)
+	now := time.Now().UTC()
+	lockUpdated := false
+
+	for _, group := range groups {
+		updated, err := restoreGroup(ctx, skillsDir, lock, group, now, results, syncErrors)
+		if err != nil {
+			return lockUpdated, err
+		}
+		if updated {
+			lockUpdated = true
+		}
+	}
+	return lockUpdated, nil
+}
+
+func groupRestoreTargets(targets []restoreTarget) []restoreGroupBatch {
+	byKey := make(map[fetchGroupKey][]restoreTarget)
+	for _, t := range targets {
+		key := fetchGroupKey{
+			url:    t.entry.SourceURL,
+			ref:    t.entry.Ref,
+			commit: t.entry.Commit,
+		}
+		byKey[key] = append(byKey[key], t)
+	}
+	return sortedBatches(byKey)
+}
+
+func sortedBatches(byKey map[fetchGroupKey][]restoreTarget) []restoreGroupBatch {
+	batches := make([]restoreGroupBatch, 0, len(byKey))
+	for k, groupTargets := range byKey {
+		batches = append(batches, restoreGroupBatch{key: k, targets: groupTargets})
+	}
+	slices.SortFunc(batches, func(a, b restoreGroupBatch) int {
+		if c := cmp.Compare(a.key.url, b.key.url); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.key.ref, b.key.ref); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.key.commit, b.key.commit)
+	})
+	return batches
+}
+
+func restoreGroup(
+	ctx context.Context,
+	skillsDir string,
+	lock *lockfile.File,
+	batch restoreGroupBatch,
+	now time.Time,
+	results map[string]SyncSkillResult,
+	syncErrors *[]SyncError,
+) (bool, error) {
+	skillPaths := collectExplicitSkillPaths(batch.targets)
+	fetched, err := gitfetch.Fetch(ctx, gitfetch.FetchOptions{
+		URL:        batch.key.url,
+		Ref:        batch.key.ref,
+		Commit:     batch.key.commit,
+		SkillPaths: skillPaths,
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		*syncErrors = append(*syncErrors, SyncError{
+			Target: batchSourceLabel(batch),
+			Err:    fmt.Errorf("fetch skills from %q: %w", batch.key.url, err),
+		})
+		return false, nil
+	}
+
+	lockUpdated := false
+	for _, target := range batch.targets {
+		sk, ok := matchFetchedSkill(target.name, target.entry, fetched)
+		if !ok {
+			*syncErrors = append(*syncErrors, SyncError{
+				Target: target.name,
+				Err:    fmt.Errorf("skill %q not found in %q", target.name, batch.key.url),
+			})
+			continue
+		}
+		sk.Name = target.name
+		if _, err := installSkill(skillsDir, sk); err != nil {
+			*syncErrors = append(*syncErrors, SyncError{
+				Target: target.name,
+				Err:    fmt.Errorf("restore skill %q: %w", target.name, err),
+			})
+			continue
+		}
+		if shouldUpdateLockEntry(target.entry, sk) {
+			entry := target.entry
+			entry.SkillFolderHash = sk.FolderHash
+			entry.Commit = sk.Commit
+			if entry.SkillPath == "" {
+				entry.SkillPath = sk.SkillPath
+			}
+			lockfile.Upsert(lock, target.name, entry, now)
+			lockUpdated = true
+		}
+		results[target.name] = SyncSkillResult{
+			Name:   target.name,
+			Status: StatusRestored,
+			Reason: target.reason,
+		}
+	}
+	return lockUpdated, nil
+}
+
+func batchSourceLabel(batch restoreGroupBatch) string {
+	if len(batch.targets) > 0 {
+		return cmp.Or(batch.targets[0].entry.Source, batch.key.url)
+	}
+	return batch.key.url
+}
+
+func collectExplicitSkillPaths(targets []restoreTarget) []string {
+	var paths []string
+	for _, t := range targets {
+		if t.entry.SkillPath == "" {
+			return nil
+		}
+		paths = append(paths, t.entry.SkillPath)
+	}
+	return paths
+}
+
+func matchFetchedSkill(name string, entry lockfile.Entry, fetched []gitfetch.Skill) (gitfetch.Skill, bool) {
+	if entry.SkillPath != "" {
+		for _, sk := range fetched {
+			if sk.SkillPath == entry.SkillPath {
+				return sk, true
+			}
+		}
+	}
+	wantName := cmp.Or(entry.SkillName, name)
+	for _, sk := range fetched {
+		if sk.Name == wantName {
+			return sk, true
+		}
+	}
+	return gitfetch.Skill{}, false
+}
+
+func shouldUpdateLockEntry(entry lockfile.Entry, sk gitfetch.Skill) bool {
+	if entry.SkillFolderHash != sk.FolderHash {
+		return true
+	}
+	return entry.Commit != sk.Commit
+}
+
+func findUntrackedDirs(skillsDir string, locked map[string]lockfile.Entry) ([]string, error) {
+	entries, err := os.ReadDir(skillsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read skills directory %q: %w", skillsDir, err)
+	}
+
+	var untracked []string
+	for _, de := range entries {
+		name := de.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		if _, ok := locked[name]; !ok {
+			untracked = append(untracked, name)
+		}
+	}
+	slices.Sort(untracked)
+	return untracked, nil
+}

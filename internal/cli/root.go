@@ -7,6 +7,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/nnutter/evne/internal/cli/add"
+	"github.com/nnutter/evne/internal/cli/sync"
 )
 
 // New builds the root evne command.
@@ -23,6 +24,7 @@ func New(version string) *cobra.Command {
 		},
 	}
 	root.AddCommand(add.NewCommand())
+	root.AddCommand(sync.NewCommand())
 	return root
 }
 
