@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 
 	"charm.land/log/v2"
 	"github.com/spf13/cobra"
@@ -118,8 +119,12 @@ func printSyncReport(out io.Writer, report skills.SyncReport) {
 	for _, sk := range report.Skills {
 		printSyncSkill(out, sk)
 	}
-	for _, name := range report.Untracked {
-		log.Warn("untracked skill directory left untouched", "name", name)
+	if len(report.Untracked) > 0 {
+		log.Warn(
+			"untracked skill directories left untouched",
+			"count", len(report.Untracked),
+			"names", strings.Join(report.Untracked, ", "),
+		)
 	}
 	for _, syncErr := range report.Errors {
 		log.Error("sync failed", "target", syncErr.Target, "err", syncErr.Err)

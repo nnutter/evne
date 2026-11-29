@@ -43,11 +43,13 @@ func TestSyncCommandRestoresDriftedSkillAndWarnsOnUntracked(t *testing.T) {
 	addCmd.SetArgs([]string{"add", "file://" + bareDir})
 	require.NoError(t, addCmd.ExecuteContext(t.Context()))
 
-	// Tamper with installed skill and create an untracked skill.
+	// Tamper with installed skill and create untracked skills.
 	installedFile := filepath.Join(home, ".agents", "skills", "demo", "SKILL.md")
 	require.NoError(t, os.WriteFile(installedFile, []byte("corrupted\n"), 0o600))
-	untrackedDir := filepath.Join(home, ".agents", "skills", "manual-skill")
-	require.NoError(t, os.MkdirAll(untrackedDir, 0o750))
+	untrackedDirA := filepath.Join(home, ".agents", "skills", "manual-alpha")
+	untrackedDirB := filepath.Join(home, ".agents", "skills", "manual-beta")
+	require.NoError(t, os.MkdirAll(untrackedDirA, 0o750))
+	require.NoError(t, os.MkdirAll(untrackedDirB, 0o750))
 
 	// Dry run reports what would be restored without modifying disk.
 	var dryOut, dryErr bytes.Buffer
@@ -58,7 +60,9 @@ func TestSyncCommandRestoresDriftedSkillAndWarnsOnUntracked(t *testing.T) {
 
 	require.NoError(t, dryCmd.ExecuteContext(t.Context()))
 	assert.Contains(t, dryOut.String(), "would restore demo (drifted)")
-	assert.Contains(t, dryErr.String(), "manual-skill")
+	assert.Equal(t, 1, strings.Count(dryErr.String(), "untracked skill directories left untouched"))
+	assert.Contains(t, dryErr.String(), "manual-alpha")
+	assert.Contains(t, dryErr.String(), "manual-beta")
 
 	stillCorrupted, err := os.ReadFile(installedFile)
 	require.NoError(t, err)
@@ -72,12 +76,15 @@ func TestSyncCommandRestoresDriftedSkillAndWarnsOnUntracked(t *testing.T) {
 
 	require.NoError(t, syncCmd.ExecuteContext(t.Context()))
 	assert.Contains(t, stdout.String(), "restored demo (drifted)")
-	assert.Contains(t, stderr.String(), "manual-skill")
+	assert.Equal(t, 1, strings.Count(stderr.String(), "untracked skill directories left untouched"))
+	assert.Contains(t, stderr.String(), "manual-alpha")
+	assert.Contains(t, stderr.String(), "manual-beta")
 
 	restored, err := os.ReadFile(installedFile)
 	require.NoError(t, err)
 	assert.Contains(t, string(restored), "# Original")
-	assert.DirExists(t, untrackedDir)
+	assert.DirExists(t, untrackedDirA)
+	assert.DirExists(t, untrackedDirB)
 }
 
 func TestSyncCommandUpdateAndPromptForNewSkill(t *testing.T) {
