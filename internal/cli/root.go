@@ -8,6 +8,7 @@ import (
 
 	"github.com/nnutter/evne/internal/cli/add"
 	"github.com/nnutter/evne/internal/cli/diff"
+	"github.com/nnutter/evne/internal/cli/remove"
 	"github.com/nnutter/evne/internal/cli/sync"
 )
 
@@ -26,6 +27,7 @@ func New(version string) *cobra.Command {
 	}
 	root.AddCommand(add.NewCommand())
 	root.AddCommand(diff.NewCommand())
+	root.AddCommand(remove.NewCommand())
 	root.AddCommand(sync.NewCommand())
 	return root
 }
