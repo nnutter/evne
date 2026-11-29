@@ -1,0 +1,222 @@
+package sync_test
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/nnutter/evne/internal/cli"
+)
+
+func TestSyncCommandRejectsArgs(t *testing.T) {
+	t.Parallel()
+
+	var stdout, stderr bytes.Buffer
+	cmd := cli.New("v0.1.0")
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"sync", "unexpected"})
+
+	err := cmd.ExecuteContext(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unknown command")
+}
+
+func TestSyncCommandRestoresDriftedSkillAndWarnsOnUntracked(t *testing.T) {
+	home := t.TempDir()
+	stateHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+
+	workDir, bareDir := initRepoWithSkill(t, "demo", "---\nname: demo\n---\n# Original\n")
+	_ = workDir
+
+	addCmd := cli.New("v0.1.0")
+	addCmd.SetOut(new(bytes.Buffer))
+	addCmd.SetErr(new(bytes.Buffer))
+	addCmd.SetArgs([]string{"add", "file://" + bareDir})
+	require.NoError(t, addCmd.ExecuteContext(t.Context()))
+
+	// Tamper with installed skill and create an untracked skill.
+	installedFile := filepath.Join(home, ".agents", "skills", "demo", "SKILL.md")
+	require.NoError(t, os.WriteFile(installedFile, []byte("corrupted\n"), 0o600))
+	untrackedDir := filepath.Join(home, ".agents", "skills", "manual-skill")
+	require.NoError(t, os.MkdirAll(untrackedDir, 0o750))
+
+	// Dry run reports what would be restored without modifying disk.
+	var dryOut, dryErr bytes.Buffer
+	dryCmd := cli.New("v0.1.0")
+	dryCmd.SetOut(&dryOut)
+	dryCmd.SetErr(&dryErr)
+	dryCmd.SetArgs([]string{"sync", "--dry-run"})
+
+	require.NoError(t, dryCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, dryOut.String(), "would restore demo (drifted)")
+	assert.Contains(t, dryErr.String(), "manual-skill")
+
+	stillCorrupted, err := os.ReadFile(installedFile)
+	require.NoError(t, err)
+	assert.Equal(t, "corrupted\n", string(stillCorrupted))
+
+	var stdout, stderr bytes.Buffer
+	syncCmd := cli.New("v0.1.0")
+	syncCmd.SetOut(&stdout)
+	syncCmd.SetErr(&stderr)
+	syncCmd.SetArgs([]string{"sync"})
+
+	require.NoError(t, syncCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, stdout.String(), "restored demo (drifted)")
+	assert.Contains(t, stderr.String(), "manual-skill")
+
+	restored, err := os.ReadFile(installedFile)
+	require.NoError(t, err)
+	assert.Contains(t, string(restored), "# Original")
+	assert.DirExists(t, untrackedDir)
+}
+
+func TestSyncCommandUpdateAndPromptForNewSkill(t *testing.T) {
+	home := t.TempDir()
+	stateHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+
+	workDir, bareDir := initRepoWithSkill(t, "demo", "---\nname: demo\n---\n# v1\n")
+
+	addCmd := cli.New("v0.1.0")
+	addCmd.SetOut(new(bytes.Buffer))
+	addCmd.SetErr(new(bytes.Buffer))
+	addCmd.SetArgs([]string{"add", "file://" + bareDir})
+	require.NoError(t, addCmd.ExecuteContext(t.Context()))
+
+	// Update demo and add a new skill in the upstream repo.
+	require.NoError(t, os.WriteFile(
+		filepath.Join(workDir, "skills", "demo", "SKILL.md"),
+		[]byte("---\nname: demo\n---\n# v2\n"),
+		0o600,
+	))
+	extraFile := filepath.Join(workDir, "skills", "extra", "SKILL.md")
+	require.NoError(t, os.MkdirAll(filepath.Dir(extraFile), 0o750))
+	require.NoError(t, os.WriteFile(extraFile, []byte("---\nname: extra\n---\n# Extra\n"), 0o600))
+	runGit(t, workDir, "add", "-A")
+	runGit(t, workDir, "commit", "-q", "-m", "Update demo and add extra")
+	runGit(t, workDir, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+	// Dry-run with --discover reports newly available skills.
+	var dryOut, dryErr bytes.Buffer
+	dryCmd := cli.New("v0.1.0")
+	dryCmd.SetOut(&dryOut)
+	dryCmd.SetErr(&dryErr)
+	dryCmd.SetArgs([]string{"sync", "--update", "--discover", "--dry-run", "--source", "file://" + bareDir})
+
+	require.NoError(t, dryCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, dryOut.String(), "would update demo (")
+	assert.Contains(t, dryOut.String(), "new skill available extra (")
+
+	// --add-discovered automatically installs newly discovered skills for that source.
+	var stdout, stderr bytes.Buffer
+	syncCmd := cli.New("v0.1.0")
+	syncCmd.SetOut(&stdout)
+	syncCmd.SetErr(&stderr)
+	syncCmd.SetArgs([]string{
+		"sync", "--update",
+		"--source", "file://" + bareDir,
+		"--add-discovered", "file://" + bareDir,
+	})
+
+	require.NoError(t, syncCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, stdout.String(), "updated demo (")
+	assert.Contains(t, stdout.String(), "installed extra (")
+
+	updatedDemo, err := os.ReadFile(filepath.Join(home, ".agents", "skills", "demo", "SKILL.md"))
+	require.NoError(t, err)
+	assert.Contains(t, string(updatedDemo), "# v2")
+	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "extra", "SKILL.md"))
+}
+
+func TestSyncCommandContinuesPastFailingSource(t *testing.T) {
+	home := t.TempDir()
+	stateHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+
+	_, badBareDir := initRepoWithSkill(t, "broken", "---\nname: broken\n---\n# v1\n")
+	goodWorkDir, goodBareDir := initRepoWithSkill(t, "healthy", "---\nname: healthy\n---\n# v1\n")
+
+	for _, bareDir := range []string{badBareDir, goodBareDir} {
+		addCmd := cli.New("v0.1.0")
+		addCmd.SetOut(new(bytes.Buffer))
+		addCmd.SetErr(new(bytes.Buffer))
+		addCmd.SetArgs([]string{"add", "file://" + bareDir})
+		require.NoError(t, addCmd.ExecuteContext(t.Context()))
+	}
+
+	require.NoError(t, os.RemoveAll(badBareDir))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(goodWorkDir, "skills", "healthy", "SKILL.md"),
+		[]byte("---\nname: healthy\n---\n# v2\n"),
+		0o600,
+	))
+	runGit(t, goodWorkDir, "add", "-A")
+	runGit(t, goodWorkDir, "commit", "-q", "-m", "Update healthy")
+	runGit(t, goodWorkDir, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+	var stdout, stderr bytes.Buffer
+	syncCmd := cli.New("v0.1.0")
+	syncCmd.SetOut(&stdout)
+	syncCmd.SetErr(&stderr)
+	syncCmd.SetArgs([]string{"sync", "--update", "--dry-run"})
+
+	err := syncCmd.ExecuteContext(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "1 error")
+	assert.Contains(t, stdout.String(), "would update healthy (")
+	assert.Contains(t, stderr.String(), "sync failed")
+	assert.Contains(t, stderr.String(), badBareDir)
+}
+
+func initRepoWithSkill(t *testing.T, name, content string) (string, string) {
+	t.Helper()
+
+	workDir := t.TempDir()
+	runGit(t, workDir, "init", "-q", "-b", "main")
+	runGit(t, workDir, "config", "user.name", "Test User")
+	runGit(t, workDir, "config", "user.email", "test@example.com")
+
+	bareDir := filepath.Join(t.TempDir(), "demo.git")
+	runGit(t, workDir, "init", "-q", "--bare", bareDir)
+	runGit(t, workDir, "remote", "add", "origin", bareDir)
+
+	skillFile := filepath.Join(workDir, "skills", name, "SKILL.md")
+	require.NoError(t, os.MkdirAll(filepath.Dir(skillFile), 0o750))
+	require.NoError(t, os.WriteFile(skillFile, []byte(content), 0o600))
+	runGit(t, workDir, "add", ".")
+	runGit(t, workDir, "commit", "-q", "-m", "Add "+name)
+	runGit(t, workDir, "push", "-q", "origin", "HEAD:refs/heads/main")
+	runGit(t, bareDir, "symbolic-ref", "HEAD", "refs/heads/main")
+	return workDir, bareDir
+}
+
+func runGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+
+	cmd := exec.CommandContext(t.Context(), "git", args...)
+	cmd.Dir = dir
+	var env []string
+	for _, kv := range os.Environ() {
+		key, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(key, "GIT_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "git %v failed: %s", args, string(out))
+}
