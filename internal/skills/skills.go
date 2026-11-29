@@ -1,0 +1,184 @@
+// Package skills implements high-level skill installation and reconciliation
+// operations independent of CLI wiring.
+package skills
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/nnutter/evne/internal/gitfetch"
+	"github.com/nnutter/evne/internal/lockfile"
+	"github.com/nnutter/evne/internal/source"
+)
+
+// Paths configures where skills and the lock file are stored.
+type Paths struct {
+	SkillsDir string
+	LockPath  string
+}
+
+// DefaultPaths returns ~/.agents/skills and the default lock file path.
+func DefaultPaths() (Paths, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return Paths{}, fmt.Errorf("resolve user home directory: %w", err)
+	}
+	lockPath, err := lockfile.DefaultPath()
+	if err != nil {
+		return Paths{}, err
+	}
+	return Paths{
+		SkillsDir: filepath.Join(home, ".agents", "skills"),
+		LockPath:  lockPath,
+	}, nil
+}
+
+// InstalledSkill summarizes one skill installed by Add.
+type InstalledSkill struct {
+	Name       string
+	InstallDir string
+	SkillPath  string
+	FolderHash string
+	Commit     string
+}
+
+// Add fetches all skills from rawSource, installs them into paths.SkillsDir,
+// and updates paths.LockPath.
+func Add(ctx context.Context, rawSource string, paths Paths) ([]InstalledSkill, error) {
+	spec, err := source.Parse(rawSource)
+	if err != nil {
+		return nil, err
+	}
+
+	fetched, err := gitfetch.Fetch(ctx, gitfetch.FetchOptions{
+		URL:     spec.URL,
+		Ref:     spec.Ref,
+		Subpath: spec.Subpath,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("fetch skills from %q: %w", rawSource, err)
+	}
+	if len(fetched) == 0 {
+		return nil, fmt.Errorf("no skills found in %q", rawSource)
+	}
+
+	lock, err := lockfile.Read(paths.LockPath)
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	installed := make([]InstalledSkill, 0, len(fetched))
+	for _, sk := range fetched {
+		installDir, err := installSkill(paths.SkillsDir, sk)
+		if err != nil {
+			return nil, fmt.Errorf("install skill %q: %w", sk.Name, err)
+		}
+
+		lockfile.Upsert(&lock, sk.Name, lockfile.Entry{
+			Source:          spec.Source,
+			SourceType:      spec.Type,
+			SourceURL:       spec.URL,
+			Ref:             spec.Ref,
+			Commit:          sk.Commit,
+			SkillPath:       sk.SkillPath,
+			SkillFolderHash: sk.FolderHash,
+		}, now)
+
+		installed = append(installed, InstalledSkill{
+			Name:       sk.Name,
+			InstallDir: installDir,
+			SkillPath:  sk.SkillPath,
+			FolderHash: sk.FolderHash,
+			Commit:     sk.Commit,
+		})
+	}
+
+	if err := lockfile.Write(paths.LockPath, lock); err != nil {
+		return nil, err
+	}
+	return installed, nil
+}
+
+func installSkill(skillsDir string, sk gitfetch.Skill) (string, error) {
+	if err := validateSkillName(sk.Name); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(skillsDir, 0o750); err != nil {
+		return "", fmt.Errorf("create skills directory %q: %w", skillsDir, err)
+	}
+
+	stageDir, err := os.MkdirTemp(skillsDir, ".evne-stage-*")
+	if err != nil {
+		return "", fmt.Errorf("create staging directory: %w", err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+
+	for _, f := range sk.Files {
+		if err := writeSkillFile(stageDir, f); err != nil {
+			return "", err
+		}
+	}
+
+	destDir := filepath.Join(skillsDir, sk.Name)
+	if err := os.RemoveAll(destDir); err != nil {
+		return "", fmt.Errorf("remove existing skill directory %q: %w", destDir, err)
+	}
+	if err := os.Rename(stageDir, destDir); err != nil {
+		return "", fmt.Errorf("move staged skill into %q: %w", destDir, err)
+	}
+	cleanup = false
+	return destDir, nil
+}
+
+func validateSkillName(name string) error {
+	if name == "" {
+		return errors.New("skill name cannot be empty")
+	}
+	if isInvalidSkillName(name) {
+		return fmt.Errorf("invalid skill name %q", name)
+	}
+	return nil
+}
+
+func isInvalidSkillName(name string) bool {
+	switch name {
+	case ".", "..":
+		return true
+	}
+	if strings.ContainsRune(name, '/') {
+		return true
+	}
+	return strings.ContainsRune(name, '\\')
+}
+
+func writeSkillFile(rootDir string, f gitfetch.SkillFile) error {
+	rel := filepath.FromSlash(f.RelPath)
+	if !filepath.IsLocal(rel) {
+		return fmt.Errorf("skill file path %q escapes skill directory", f.RelPath)
+	}
+	fullPath := filepath.Join(rootDir, rel)
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o750); err != nil {
+		return fmt.Errorf("create parent directory for %q: %w", f.RelPath, err)
+	}
+	if f.IsSymlink {
+		if err := os.Symlink(string(f.Content), fullPath); err != nil {
+			return fmt.Errorf("create symlink %q: %w", f.RelPath, err)
+		}
+		return nil
+	}
+	if err := os.WriteFile(fullPath, f.Content, f.Mode); err != nil {
+		return fmt.Errorf("write file %q: %w", f.RelPath, err)
+	}
+	return nil
+}

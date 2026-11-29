@@ -5,6 +5,8 @@ import (
 
 	"charm.land/log/v2"
 	"github.com/spf13/cobra"
+
+	"github.com/nnutter/evne/internal/cli/add"
 )
 
 // New builds the root evne command.
@@ -20,6 +22,7 @@ func New(version string) *cobra.Command {
 			log.SetDefault(NewLogger(cmd.ErrOrStderr()))
 		},
 	}
+	root.AddCommand(add.NewCommand())
 	return root
 }
 
