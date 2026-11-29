@@ -15,7 +15,6 @@ import (
 	"strings"
 
 	"github.com/go-git/go-git/v6/plumbing"
-	"github.com/go-git/go-git/v6/plumbing/client"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
@@ -67,7 +66,7 @@ func Fetch(ctx context.Context, opts FetchOptions) ([]Skill, error) {
 		return nil, fmt.Errorf("parse repository URL %q: %w", opts.URL, err)
 	}
 
-	c := client.New()
+	c := newClient(parsedURL)
 	defer func() { _ = c.Close() }()
 
 	session, err := c.Handshake(ctx, &transport.Request{
