@@ -48,13 +48,18 @@ func TestFetchExplicitSkillPaths(t *testing.T) {
 	t.Parallel()
 
 	repoURL := createBareSkillRepo(t, map[string]string{
-		"skills/alpha/SKILL.md": "---\nname: alpha\n---\n# Alpha\n",
-		"skills/beta/SKILL.md":  "---\nname: beta\n---\n# Beta\n",
+		"skills/alpha/SKILL.md":  "---\nname: alpha\n---\n# Alpha\n",
+		"skills/beta/SKILL.md":   "---\nname: beta\n---\n# Beta\n",
+		"skills/empty/README.md": "# Not a skill\n",
 	})
 
 	got, err := gitfetch.Fetch(t.Context(), gitfetch.FetchOptions{
-		URL:        repoURL,
-		SkillPaths: []string{"skills/beta/SKILL.md"},
+		URL: repoURL,
+		SkillPaths: []string{
+			"skills/beta/SKILL.md",
+			"skills/removed/SKILL.md",
+			"skills/empty/SKILL.md",
+		},
 	})
 	require.NoError(t, err)
 	require.Len(t, got, 1)
