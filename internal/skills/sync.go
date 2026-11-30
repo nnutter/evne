@@ -36,18 +36,23 @@ const (
 	StatusInstalled SyncStatus = "installed"
 	// StatusNewAvailable indicates a newly discovered skill is available under DryRun.
 	StatusNewAvailable SyncStatus = "new-available"
+	// StatusRemoved indicates a skill deleted upstream was removed locally.
+	StatusRemoved SyncStatus = "removed"
+	// StatusRemovedUpstream indicates a skill was deleted upstream and left locally.
+	StatusRemovedUpstream SyncStatus = "removed-upstream"
 
 	shortCommitLen = 7
 )
 
 // SyncOptions configures Sync behavior.
 type SyncOptions struct {
-	DryRun          bool
-	Update          bool
-	Discover        bool
-	AddDiscovered   []string
-	Filter          FilterOptions
-	SelectNewSkills func(source string, names []string) ([]string, error)
+	DryRun              bool
+	Update              bool
+	Discover            bool
+	AddDiscovered       []string
+	Filter              FilterOptions
+	SelectNewSkills     func(source string, names []string) ([]string, error)
+	SelectRemovedSkills func(source string, names []string) ([]string, error)
 }
 
 // SyncSkillResult reports the sync outcome for a single skill.
@@ -87,12 +92,20 @@ type restoreGroupBatch struct {
 	targets []restoreTarget
 }
 
+type batchUpdatePolicy struct {
+	discoverNew bool
+	autoAdd     bool
+	autoRemove  bool
+}
+
 // Sync verifies selected skills recorded in paths.LockPath against their
 // on-disk contents in paths.SkillsDir. When opts.Update is true, Sync fetches
-// the latest revision from each source. When opts.Discover is true (or a source
-// matches opts.AddDiscovered), Sync also discovers uninstalled skills in those
-// sources and installs auto-accepted or selected ones via opts.SelectNewSkills.
-// Directories in paths.SkillsDir that are not in the lock file are reported in
+// the latest revision from each source, prompts to remove locked skills deleted
+// upstream via opts.SelectRemovedSkills (or removes them automatically when the
+// source matches opts.AddDiscovered), and when opts.Discover is true (or a
+// source matches opts.AddDiscovered), discovers uninstalled skills and installs
+// auto-accepted or selected ones via opts.SelectNewSkills. Directories in
+// paths.SkillsDir that are not in the lock file are reported in
 // SyncReport.Untracked when unscoped.
 func Sync(ctx context.Context, paths Paths, opts SyncOptions) (SyncReport, error) {
 	if err := validateSyncOptions(opts); err != nil {
@@ -195,9 +208,8 @@ func syncWithUpdates(
 	allowDiscover := len(opts.Filter.Skills) == 0
 
 	for _, batch := range batches {
-		autoAdd := shouldAutoAddBatch(allowDiscover, batch, opts.AddDiscovered)
-		discoverBatch := shouldDiscoverBatch(allowDiscover, opts.Discover, autoAdd)
-		updated, err := updateBatch(ctx, paths.SkillsDir, lock, batch, opts, discoverBatch, autoAdd, now, resultsByName, syncErrors)
+		policy := makeBatchUpdatePolicy(allowDiscover, batch, opts)
+		updated, err := updateBatch(ctx, paths.SkillsDir, lock, batch, opts, policy, now, resultsByName, syncErrors)
 		if err != nil {
 			return err
 		}
@@ -225,11 +237,17 @@ func validateSyncOptions(opts SyncOptions) error {
 	return nil
 }
 
-func shouldAutoAddBatch(allowDiscover bool, batch restoreGroupBatch, rawSources []string) bool {
-	if !allowDiscover {
-		return false
+func makeBatchUpdatePolicy(allowDiscover bool, batch restoreGroupBatch, opts SyncOptions) batchUpdatePolicy {
+	autoRemove := batchMatchesSources(batch, opts.AddDiscovered)
+	autoAdd := false
+	if allowDiscover {
+		autoAdd = autoRemove
 	}
-	return batchMatchesSources(batch, rawSources)
+	return batchUpdatePolicy{
+		discoverNew: shouldDiscoverBatch(allowDiscover, opts.Discover, autoAdd),
+		autoAdd:     autoAdd,
+		autoRemove:  autoRemove,
+	}
 }
 
 func shouldDiscoverBatch(allowDiscover, discover, autoAdd bool) bool {
@@ -278,14 +296,13 @@ func updateBatch(
 	lock *lockfile.File,
 	batch restoreGroupBatch,
 	opts SyncOptions,
-	discoverNew bool,
-	autoAdd bool,
+	policy batchUpdatePolicy,
 	now time.Time,
 	results map[string]SyncSkillResult,
 	syncErrors *[]SyncError,
 ) (bool, error) {
 	var skillPaths []string
-	if !discoverNew {
+	if !policy.discoverNew {
 		skillPaths = collectExplicitSkillPaths(batch.targets)
 	}
 	fetched, err := gitfetch.Fetch(ctx, gitfetch.FetchOptions{
@@ -304,9 +321,49 @@ func updateBatch(
 		return false, nil
 	}
 
+	lockUpdated, removedTargets := applyBatchTargets(skillsDir, lock, batch.targets, fetched, opts.DryRun, now, results, syncErrors)
+
+	if len(removedTargets) > 0 {
+		removedAny, err := handleRemovedSourceSkills(skillsDir, lock, batch, removedTargets, opts, policy.autoRemove, results)
+		if err != nil {
+			return lockUpdated, err
+		}
+		if removedAny {
+			lockUpdated = true
+		}
+	}
+
+	if policy.discoverNew {
+		installedNew, err := handleNewSourceSkills(skillsDir, lock, batch, fetched, opts, policy.autoAdd, now, results)
+		if err != nil {
+			return lockUpdated, err
+		}
+		if installedNew {
+			lockUpdated = true
+		}
+	}
+	return lockUpdated, nil
+}
+
+func applyBatchTargets(
+	skillsDir string,
+	lock *lockfile.File,
+	targets []restoreTarget,
+	fetched []gitfetch.Skill,
+	dryRun bool,
+	now time.Time,
+	results map[string]SyncSkillResult,
+	syncErrors *[]SyncError,
+) (bool, []restoreTarget) {
 	lockUpdated := false
-	for _, target := range batch.targets {
-		updated, err := applyUpdateTarget(skillsDir, lock, target, fetched, opts.DryRun, now, results)
+	var removedTargets []restoreTarget
+	for _, target := range targets {
+		sk, ok := matchFetchedSkill(target.name, target.entry, fetched)
+		if !ok {
+			removedTargets = append(removedTargets, target)
+			continue
+		}
+		updated, err := applyUpdateTarget(skillsDir, lock, target, sk, dryRun, now, results)
 		if err != nil {
 			*syncErrors = append(*syncErrors, SyncError{
 				Target: target.name,
@@ -318,32 +375,18 @@ func updateBatch(
 			lockUpdated = true
 		}
 	}
-
-	if discoverNew {
-		installedNew, err := handleNewSourceSkills(skillsDir, lock, batch, fetched, opts, autoAdd, now, results)
-		if err != nil {
-			return lockUpdated, err
-		}
-		if installedNew {
-			lockUpdated = true
-		}
-	}
-	return lockUpdated, nil
+	return lockUpdated, removedTargets
 }
 
 func applyUpdateTarget(
 	skillsDir string,
 	lock *lockfile.File,
 	target restoreTarget,
-	fetched []gitfetch.Skill,
+	sk gitfetch.Skill,
 	dryRun bool,
 	now time.Time,
 	results map[string]SyncSkillResult,
 ) (bool, error) {
-	sk, ok := matchFetchedSkill(target.name, target.entry, fetched)
-	if !ok {
-		return false, fmt.Errorf("skill %q not found in %q", target.name, target.entry.SourceURL)
-	}
 	diskReason, err := checkSkillOnDisk(skillsDir, target.name, target.entry)
 	if err != nil {
 		return false, err
@@ -405,6 +448,80 @@ func installUpdatedSkill(
 		Reason: reason,
 	}
 	return true, nil
+}
+
+func handleRemovedSourceSkills(
+	skillsDir string,
+	lock *lockfile.File,
+	batch restoreGroupBatch,
+	removedTargets []restoreTarget,
+	opts SyncOptions,
+	autoRemove bool,
+	results map[string]SyncSkillResult,
+) (bool, error) {
+	sourceLabel := batchSourceLabel(batch)
+	if opts.DryRun {
+		for _, target := range removedTargets {
+			results[target.name] = SyncSkillResult{
+				Name:   target.name,
+				Status: StatusRemovedUpstream,
+				Reason: sourceLabel,
+			}
+		}
+		return false, nil
+	}
+
+	chosen, err := chooseRemovedSkills(sourceLabel, removedTargets, autoRemove, opts.SelectRemovedSkills)
+	if err != nil {
+		return false, err
+	}
+
+	lockUpdated := false
+	for _, target := range removedTargets {
+		if !slices.Contains(chosen, target.name) {
+			results[target.name] = SyncSkillResult{
+				Name:   target.name,
+				Status: StatusRemovedUpstream,
+				Reason: sourceLabel,
+			}
+			continue
+		}
+		if err := validateSkillName(target.name); err != nil {
+			return lockUpdated, err
+		}
+		deletedFromLock, err := removeOne(target.name, skillsDir, lock)
+		if err != nil {
+			return lockUpdated, fmt.Errorf("remove skill %q: %w", target.name, err)
+		}
+		if deletedFromLock {
+			lockUpdated = true
+		}
+		results[target.name] = SyncSkillResult{
+			Name:   target.name,
+			Status: StatusRemoved,
+			Reason: sourceLabel,
+		}
+	}
+	return lockUpdated, nil
+}
+
+func chooseRemovedSkills(
+	sourceLabel string,
+	removedTargets []restoreTarget,
+	autoRemove bool,
+	selectFn func(source string, names []string) ([]string, error),
+) ([]string, error) {
+	names := make([]string, 0, len(removedTargets))
+	for _, target := range removedTargets {
+		names = append(names, target.name)
+	}
+	if autoRemove {
+		return names, nil
+	}
+	if selectFn == nil {
+		return nil, nil
+	}
+	return selectFn(sourceLabel, names)
 }
 
 func handleNewSourceSkills(
