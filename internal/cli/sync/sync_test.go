@@ -303,6 +303,86 @@ func TestSyncCommandSimplifiesAuthErrors(t *testing.T) {
 	assert.NotContains(t, gotErr, "fetch skills from")
 }
 
+func TestSyncCommandSkipSourceAndCompletion(t *testing.T) {
+	home := t.TempDir()
+	stateHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+
+	_, badBareDir := initRepoWithSkill(t, "broken", "---\nname: broken\n---\n# v1\n")
+	skippedWorkDir, skippedBareDir := initRepoWithSkill(t, "skipped", "---\nname: skipped\n---\n# v1\n")
+	healthyWorkDir, healthyBareDir := initRepoWithSkill(t, "healthy", "---\nname: healthy\n---\n# v1\n")
+
+	for _, bareDir := range []string{badBareDir, skippedBareDir, healthyBareDir} {
+		addCmd := cli.New("v0.1.0")
+		addCmd.SetOut(new(bytes.Buffer))
+		addCmd.SetErr(new(bytes.Buffer))
+		addCmd.SetArgs([]string{"add", "file://" + bareDir})
+		require.NoError(t, addCmd.ExecuteContext(t.Context()))
+	}
+
+	require.NoError(t, os.RemoveAll(badBareDir))
+	for _, repo := range []struct {
+		workDir string
+		name    string
+	}{
+		{workDir: skippedWorkDir, name: "skipped"},
+		{workDir: healthyWorkDir, name: "healthy"},
+	} {
+		require.NoError(t, os.WriteFile(
+			filepath.Join(repo.workDir, "skills", repo.name, "SKILL.md"),
+			[]byte("---\nname: "+repo.name+"\n---\n# v2\n"),
+			0o600,
+		))
+		runGit(t, repo.workDir, "add", "-A")
+		runGit(t, repo.workDir, "commit", "-q", "-m", "Update "+repo.name)
+		runGit(t, repo.workDir, "push", "-q", "origin", "HEAD:refs/heads/main")
+	}
+
+	// --skip-source requires --update.
+	noUpdateCmd := cli.New("v0.1.0")
+	noUpdateCmd.SetOut(new(bytes.Buffer))
+	noUpdateCmd.SetErr(new(bytes.Buffer))
+	noUpdateCmd.SetArgs([]string{"sync", "--skip-source", "file://" + badBareDir})
+	err := noUpdateCmd.ExecuteContext(t.Context())
+	require.ErrorContains(t, err, "--update")
+
+	// Repeatable --skip-source skips the named sources while updating remaining ones.
+	var stdout, stderr bytes.Buffer
+	syncCmd := cli.New("v0.1.0")
+	syncCmd.SetOut(&stdout)
+	syncCmd.SetErr(&stderr)
+	syncCmd.SetArgs([]string{
+		"sync", "--update",
+		"--skip-source", "file://" + badBareDir,
+		"--skip-source", "file://" + skippedBareDir,
+	})
+
+	require.NoError(t, syncCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, stdout.String(), "updated healthy (")
+	assert.NotContains(t, stdout.String(), "skipped")
+	assert.NotContains(t, stdout.String(), "broken")
+	assert.Empty(t, stderr.String())
+
+	skippedContent, err := os.ReadFile(filepath.Join(home, ".agents", "skills", "skipped", "SKILL.md"))
+	require.NoError(t, err)
+	assert.Contains(t, string(skippedContent), "# v1")
+
+	healthyContent, err := os.ReadFile(filepath.Join(home, ".agents", "skills", "healthy", "SKILL.md"))
+	require.NoError(t, err)
+	assert.Contains(t, string(healthyContent), "# v2")
+
+	// --skip-source completes locked sources like --source.
+	var compOut bytes.Buffer
+	compCmd := cli.New("v0.1.0")
+	compCmd.SetOut(&compOut)
+	compCmd.SetErr(new(bytes.Buffer))
+	compCmd.SetArgs([]string{"__complete", "sync", "--skip-source", ""})
+	require.NoError(t, compCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, compOut.String(), strings.TrimSuffix("file://"+healthyBareDir, ".git"))
+	assert.Contains(t, compOut.String(), strings.TrimSuffix("file://"+skippedBareDir, ".git"))
+}
+
 func initRepoWithSkill(t *testing.T, name, content string) (string, string) {
 	t.Helper()
 
