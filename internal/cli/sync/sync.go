@@ -27,9 +27,11 @@ func NewCommand() *cobra.Command {
 	cmd.Flags().Bool("discover", false, "Discover new skills in synced sources and select which to install (requires --update)")
 	cmd.Flags().StringSlice("add-discovered", nil, "Automatically install newly discovered skills and remove skills deleted from the named source (repeatable, requires --update)")
 	cmd.Flags().StringSlice("skill", nil, "Sync only the named skill (repeatable)")
+	cmd.Flags().StringSlice("skip-source", nil, "Skip updating skills from the named source (repeatable, requires --update)")
 	cmd.Flags().StringSlice("source", nil, "Sync only installed skills from the named source (repeatable)")
 	_ = cmd.RegisterFlagCompletionFunc("add-discovered", skillselect.CompleteSourceFlag)
 	_ = cmd.RegisterFlagCompletionFunc("skill", skillselect.CompleteSkillFlag)
+	_ = cmd.RegisterFlagCompletionFunc("skip-source", skillselect.CompleteSourceFlag)
 	_ = cmd.RegisterFlagCompletionFunc("source", skillselect.CompleteSourceFlag)
 	return cmd
 }
@@ -75,6 +77,10 @@ func parseSyncOptions(cmd *cobra.Command) (skills.SyncOptions, error) {
 	if err != nil {
 		return skills.SyncOptions{}, err
 	}
+	skipSources, err := cmd.Flags().GetStringSlice("skip-source")
+	if err != nil {
+		return skills.SyncOptions{}, err
+	}
 	sources, err := cmd.Flags().GetStringSlice("source")
 	if err != nil {
 		return skills.SyncOptions{}, err
@@ -84,6 +90,7 @@ func parseSyncOptions(cmd *cobra.Command) (skills.SyncOptions, error) {
 		Update:        update,
 		Discover:      discover,
 		AddDiscovered: addDiscovered,
+		SkipSources:   skipSources,
 		Filter: skills.FilterOptions{
 			Skills:  skillNames,
 			Sources: sources,
