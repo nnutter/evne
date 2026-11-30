@@ -149,6 +149,61 @@ func TestSyncCommandUpdateAndPromptForNewSkill(t *testing.T) {
 	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "extra", "SKILL.md"))
 }
 
+func TestSyncCommandHandlesRenamedUpstreamSkill(t *testing.T) {
+	home := t.TempDir()
+	stateHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+
+	workDir, bareDir := initRepoWithSkill(t, "old-skill", "---\nname: old-skill\n---\n# v1\n")
+
+	addCmd := cli.New("v0.1.0")
+	addCmd.SetOut(new(bytes.Buffer))
+	addCmd.SetErr(new(bytes.Buffer))
+	addCmd.SetArgs([]string{"add", "file://" + bareDir})
+	require.NoError(t, addCmd.ExecuteContext(t.Context()))
+
+	// Rename old-skill to new-skill upstream.
+	require.NoError(t, os.RemoveAll(filepath.Join(workDir, "skills", "old-skill")))
+	newSkillFile := filepath.Join(workDir, "skills", "new-skill", "SKILL.md")
+	require.NoError(t, os.MkdirAll(filepath.Dir(newSkillFile), 0o750))
+	require.NoError(t, os.WriteFile(newSkillFile, []byte("---\nname: new-skill\n---\n# v2\n"), 0o600))
+	runGit(t, workDir, "add", "-A")
+	runGit(t, workDir, "commit", "-q", "-m", "Rename old-skill to new-skill")
+	runGit(t, workDir, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+	// Dry-run reports the removed upstream skill without failing.
+	var dryOut, dryErr bytes.Buffer
+	dryCmd := cli.New("v0.1.0")
+	dryCmd.SetOut(&dryOut)
+	dryCmd.SetErr(&dryErr)
+	dryCmd.SetArgs([]string{"sync", "--update", "--dry-run", "--source", "file://" + bareDir})
+
+	require.NoError(t, dryCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, dryOut.String(), "removed upstream old-skill (")
+	assert.Empty(t, dryErr.String())
+	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "old-skill", "SKILL.md"))
+
+	// --add-discovered removes the deleted skill and installs the renamed replacement.
+	var stdout, stderr bytes.Buffer
+	syncCmd := cli.New("v0.1.0")
+	syncCmd.SetOut(&stdout)
+	syncCmd.SetErr(&stderr)
+	syncCmd.SetArgs([]string{
+		"sync", "--update",
+		"--source", "file://" + bareDir,
+		"--add-discovered", "file://" + bareDir,
+	})
+
+	require.NoError(t, syncCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, stdout.String(), "removed old-skill (")
+	assert.Contains(t, stdout.String(), "installed new-skill (")
+	assert.Empty(t, stderr.String())
+
+	assert.NoDirExists(t, filepath.Join(home, ".agents", "skills", "old-skill"))
+	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "new-skill", "SKILL.md"))
+}
+
 func TestSyncCommandContinuesPastFailingSource(t *testing.T) {
 	home := t.TempDir()
 	stateHome := t.TempDir()
