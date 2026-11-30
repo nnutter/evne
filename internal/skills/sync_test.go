@@ -414,3 +414,137 @@ func TestSyncContinuesPastFailingSource(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(restoredGood), "Good v2")
 }
+
+func TestSyncUpdatePromptsForRemovedSkills(t *testing.T) {
+	t.Parallel()
+
+	repo := newUpdatableRepo(t, map[string]string{
+		"skills/alpha/SKILL.md": "---\nname: alpha\n---\n# Alpha v1\n",
+		"skills/beta/SKILL.md":  "---\nname: beta\n---\n# Beta v1\n",
+		"skills/gamma/SKILL.md": "---\nname: gamma\n---\n# Gamma v1\n",
+	})
+
+	baseDir := t.TempDir()
+	paths := skills.Paths{
+		SkillsDir: filepath.Join(baseDir, ".agents", "skills"),
+		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
+	}
+
+	_, err := skills.Add(t.Context(), repo.url, paths)
+	require.NoError(t, err)
+
+	// Remove beta and rename gamma upstream while updating alpha.
+	repo.commitAndPush(t, "Update alpha, remove beta, rename gamma", map[string]string{
+		"skills/alpha/SKILL.md":         "---\nname: alpha\n---\n# Alpha v2\n",
+		"skills/gamma-renamed/SKILL.md": "---\nname: gamma-renamed\n---\n# Gamma renamed\n",
+	}, []string{"skills/beta", "skills/gamma"})
+
+	// Dry-run reports removed upstream skills without modifying disk or lockfile.
+	dryReport, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
+		DryRun: true,
+		Update: true,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, dryReport.Errors)
+	assert.Equal(t, []skills.SyncSkillResult{
+		{Name: "alpha", Status: skills.StatusNeedsUpdate, Reason: dryReport.Skills[0].Reason},
+		{Name: "beta", Status: skills.StatusRemovedUpstream, Reason: strings.TrimSuffix(repo.url, ".git")},
+		{Name: "gamma", Status: skills.StatusRemovedUpstream, Reason: strings.TrimSuffix(repo.url, ".git")},
+	}, dryReport.Skills)
+	assert.FileExists(t, filepath.Join(paths.SkillsDir, "beta", "SKILL.md"))
+	assert.FileExists(t, filepath.Join(paths.SkillsDir, "gamma", "SKILL.md"))
+
+	// Real update prompts for removed skills and deletes only the chosen ones.
+	var promptedSources []string
+	var promptedNames [][]string
+	report, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
+		Update: true,
+		SelectRemovedSkills: func(src string, names []string) ([]string, error) {
+			promptedSources = append(promptedSources, src)
+			promptedNames = append(promptedNames, names)
+			return []string{"beta"}, nil
+		},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, report.Errors)
+	require.Len(t, promptedSources, 1)
+	assert.Equal(t, [][]string{{"beta", "gamma"}}, promptedNames)
+
+	statusByName := make(map[string]skills.SyncStatus, len(report.Skills))
+	for _, r := range report.Skills {
+		statusByName[r.Name] = r.Status
+	}
+	assert.Equal(t, skills.StatusUpdated, statusByName["alpha"])
+	assert.Equal(t, skills.StatusRemoved, statusByName["beta"])
+	assert.Equal(t, skills.StatusRemovedUpstream, statusByName["gamma"])
+
+	assert.NoDirExists(t, filepath.Join(paths.SkillsDir, "beta"))
+	assert.FileExists(t, filepath.Join(paths.SkillsDir, "gamma", "SKILL.md"))
+
+	lock, err := lockfile.Read(paths.LockPath)
+	require.NoError(t, err)
+	assert.NotContains(t, lock.Skills, "beta")
+	assert.Contains(t, lock.Skills, "gamma")
+}
+
+func TestSyncAddDiscoveredAutoRemovesDeletedSkillsForMatchingSourceOnly(t *testing.T) {
+	t.Parallel()
+
+	repoA := newUpdatableRepo(t, map[string]string{
+		"skills/alpha/SKILL.md": "---\nname: alpha\n---\n# Alpha v1\n",
+	})
+	repoB := newUpdatableRepo(t, map[string]string{
+		"skills/beta/SKILL.md": "---\nname: beta\n---\n# Beta v1\n",
+	})
+
+	baseDir := t.TempDir()
+	paths := skills.Paths{
+		SkillsDir: filepath.Join(baseDir, ".agents", "skills"),
+		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
+	}
+
+	_, err := skills.Add(t.Context(), repoA.url, paths)
+	require.NoError(t, err)
+	_, err = skills.Add(t.Context(), repoB.url, paths)
+	require.NoError(t, err)
+
+	// Rename alpha in repoA and remove beta in repoB.
+	repoA.commitAndPush(t, "Rename alpha to alpha-v2", map[string]string{
+		"skills/alpha-v2/SKILL.md": "---\nname: alpha-v2\n---\n# Alpha v2\n",
+	}, []string{"skills/alpha"})
+	repoB.commitAndPush(t, "Remove beta", nil, []string{"skills/beta"})
+
+	var promptedSources []string
+	var promptedNames [][]string
+	report, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
+		Update:        true,
+		AddDiscovered: []string{repoA.url},
+		SelectRemovedSkills: func(src string, names []string) ([]string, error) {
+			promptedSources = append(promptedSources, src)
+			promptedNames = append(promptedNames, names)
+			return nil, nil
+		},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, report.Errors)
+	assert.Equal(t, []string{strings.TrimSuffix(repoB.url, ".git")}, promptedSources)
+	assert.Equal(t, [][]string{{"beta"}}, promptedNames)
+
+	statusByName := make(map[string]skills.SyncStatus, len(report.Skills))
+	for _, r := range report.Skills {
+		statusByName[r.Name] = r.Status
+	}
+	assert.Equal(t, skills.StatusRemoved, statusByName["alpha"])
+	assert.Equal(t, skills.StatusInstalled, statusByName["alpha-v2"])
+	assert.Equal(t, skills.StatusRemovedUpstream, statusByName["beta"])
+
+	assert.NoDirExists(t, filepath.Join(paths.SkillsDir, "alpha"))
+	assert.FileExists(t, filepath.Join(paths.SkillsDir, "alpha-v2", "SKILL.md"))
+	assert.FileExists(t, filepath.Join(paths.SkillsDir, "beta", "SKILL.md"))
+
+	lock, err := lockfile.Read(paths.LockPath)
+	require.NoError(t, err)
+	assert.NotContains(t, lock.Skills, "alpha")
+	assert.Contains(t, lock.Skills, "alpha-v2")
+	assert.Contains(t, lock.Skills, "beta")
+}

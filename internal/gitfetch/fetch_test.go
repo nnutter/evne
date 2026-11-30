@@ -1,6 +1,8 @@
 package gitfetch_test
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,13 +48,18 @@ func TestFetchExplicitSkillPaths(t *testing.T) {
 	t.Parallel()
 
 	repoURL := createBareSkillRepo(t, map[string]string{
-		"skills/alpha/SKILL.md": "---\nname: alpha\n---\n# Alpha\n",
-		"skills/beta/SKILL.md":  "---\nname: beta\n---\n# Beta\n",
+		"skills/alpha/SKILL.md":  "---\nname: alpha\n---\n# Alpha\n",
+		"skills/beta/SKILL.md":   "---\nname: beta\n---\n# Beta\n",
+		"skills/empty/README.md": "# Not a skill\n",
 	})
 
 	got, err := gitfetch.Fetch(t.Context(), gitfetch.FetchOptions{
-		URL:        repoURL,
-		SkillPaths: []string{"skills/beta/SKILL.md"},
+		URL: repoURL,
+		SkillPaths: []string{
+			"skills/beta/SKILL.md",
+			"skills/removed/SKILL.md",
+			"skills/empty/SKILL.md",
+		},
 	})
 	require.NoError(t, err)
 	require.Len(t, got, 1)
@@ -99,6 +106,54 @@ func TestFetchStandardRootsSkipRecursiveFallback(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Equal(t, "alpha", got[0].Name)
 	assert.Equal(t, "skills/alpha/SKILL.md", got[0].SkillPath)
+}
+
+func TestFetchSimplifiesAuthErrors(t *testing.T) {
+	t.Parallel()
+
+	type testCase struct {
+		name    string
+		status  int
+		body    string
+		wantErr error
+		wantMsg string
+	}
+
+	cases := []testCase{
+		{
+			name:    "401 Unauthorized",
+			status:  http.StatusUnauthorized,
+			body:    "Repository not found.",
+			wantErr: gitfetch.ErrUnauthorized,
+			wantMsg: "401 Unauthorized",
+		},
+		{
+			name:    "403 Forbidden",
+			status:  http.StatusForbidden,
+			body:    "Access denied by policy.",
+			wantErr: gitfetch.ErrForbidden,
+			wantMsg: "403 Forbidden",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+
+			_, err := gitfetch.Fetch(t.Context(), gitfetch.FetchOptions{
+				URL: srv.URL + "/org/repo.git",
+			})
+			require.ErrorIs(t, err, tc.wantErr)
+			assert.Equal(t, tc.wantMsg, err.Error())
+		})
+	}
 }
 
 func createBareSkillRepo(t *testing.T, files map[string]string) string {

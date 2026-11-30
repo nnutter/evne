@@ -2,6 +2,8 @@ package sync_test
 
 import (
 	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/nnutter/evne/internal/cli"
+	"github.com/nnutter/evne/internal/lockfile"
 )
 
 func TestSyncCommandRejectsArgs(t *testing.T) {
@@ -43,11 +46,13 @@ func TestSyncCommandRestoresDriftedSkillAndWarnsOnUntracked(t *testing.T) {
 	addCmd.SetArgs([]string{"add", "file://" + bareDir})
 	require.NoError(t, addCmd.ExecuteContext(t.Context()))
 
-	// Tamper with installed skill and create an untracked skill.
+	// Tamper with installed skill and create untracked skills.
 	installedFile := filepath.Join(home, ".agents", "skills", "demo", "SKILL.md")
 	require.NoError(t, os.WriteFile(installedFile, []byte("corrupted\n"), 0o600))
-	untrackedDir := filepath.Join(home, ".agents", "skills", "manual-skill")
-	require.NoError(t, os.MkdirAll(untrackedDir, 0o750))
+	untrackedDirA := filepath.Join(home, ".agents", "skills", "manual-alpha")
+	untrackedDirB := filepath.Join(home, ".agents", "skills", "manual-beta")
+	require.NoError(t, os.MkdirAll(untrackedDirA, 0o750))
+	require.NoError(t, os.MkdirAll(untrackedDirB, 0o750))
 
 	// Dry run reports what would be restored without modifying disk.
 	var dryOut, dryErr bytes.Buffer
@@ -58,7 +63,9 @@ func TestSyncCommandRestoresDriftedSkillAndWarnsOnUntracked(t *testing.T) {
 
 	require.NoError(t, dryCmd.ExecuteContext(t.Context()))
 	assert.Contains(t, dryOut.String(), "would restore demo (drifted)")
-	assert.Contains(t, dryErr.String(), "manual-skill")
+	assert.Equal(t, 1, strings.Count(dryErr.String(), "untracked skill directories left untouched"))
+	assert.Contains(t, dryErr.String(), "manual-alpha")
+	assert.Contains(t, dryErr.String(), "manual-beta")
 
 	stillCorrupted, err := os.ReadFile(installedFile)
 	require.NoError(t, err)
@@ -72,12 +79,15 @@ func TestSyncCommandRestoresDriftedSkillAndWarnsOnUntracked(t *testing.T) {
 
 	require.NoError(t, syncCmd.ExecuteContext(t.Context()))
 	assert.Contains(t, stdout.String(), "restored demo (drifted)")
-	assert.Contains(t, stderr.String(), "manual-skill")
+	assert.Equal(t, 1, strings.Count(stderr.String(), "untracked skill directories left untouched"))
+	assert.Contains(t, stderr.String(), "manual-alpha")
+	assert.Contains(t, stderr.String(), "manual-beta")
 
 	restored, err := os.ReadFile(installedFile)
 	require.NoError(t, err)
 	assert.Contains(t, string(restored), "# Original")
-	assert.DirExists(t, untrackedDir)
+	assert.DirExists(t, untrackedDirA)
+	assert.DirExists(t, untrackedDirB)
 }
 
 func TestSyncCommandUpdateAndPromptForNewSkill(t *testing.T) {
@@ -139,6 +149,61 @@ func TestSyncCommandUpdateAndPromptForNewSkill(t *testing.T) {
 	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "extra", "SKILL.md"))
 }
 
+func TestSyncCommandHandlesRenamedUpstreamSkill(t *testing.T) {
+	home := t.TempDir()
+	stateHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+
+	workDir, bareDir := initRepoWithSkill(t, "old-skill", "---\nname: old-skill\n---\n# v1\n")
+
+	addCmd := cli.New("v0.1.0")
+	addCmd.SetOut(new(bytes.Buffer))
+	addCmd.SetErr(new(bytes.Buffer))
+	addCmd.SetArgs([]string{"add", "file://" + bareDir})
+	require.NoError(t, addCmd.ExecuteContext(t.Context()))
+
+	// Rename old-skill to new-skill upstream.
+	require.NoError(t, os.RemoveAll(filepath.Join(workDir, "skills", "old-skill")))
+	newSkillFile := filepath.Join(workDir, "skills", "new-skill", "SKILL.md")
+	require.NoError(t, os.MkdirAll(filepath.Dir(newSkillFile), 0o750))
+	require.NoError(t, os.WriteFile(newSkillFile, []byte("---\nname: new-skill\n---\n# v2\n"), 0o600))
+	runGit(t, workDir, "add", "-A")
+	runGit(t, workDir, "commit", "-q", "-m", "Rename old-skill to new-skill")
+	runGit(t, workDir, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+	// Dry-run reports the removed upstream skill without failing.
+	var dryOut, dryErr bytes.Buffer
+	dryCmd := cli.New("v0.1.0")
+	dryCmd.SetOut(&dryOut)
+	dryCmd.SetErr(&dryErr)
+	dryCmd.SetArgs([]string{"sync", "--update", "--dry-run", "--source", "file://" + bareDir})
+
+	require.NoError(t, dryCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, dryOut.String(), "removed upstream old-skill (")
+	assert.Empty(t, dryErr.String())
+	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "old-skill", "SKILL.md"))
+
+	// --add-discovered removes the deleted skill and installs the renamed replacement.
+	var stdout, stderr bytes.Buffer
+	syncCmd := cli.New("v0.1.0")
+	syncCmd.SetOut(&stdout)
+	syncCmd.SetErr(&stderr)
+	syncCmd.SetArgs([]string{
+		"sync", "--update",
+		"--source", "file://" + bareDir,
+		"--add-discovered", "file://" + bareDir,
+	})
+
+	require.NoError(t, syncCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, stdout.String(), "removed old-skill (")
+	assert.Contains(t, stdout.String(), "installed new-skill (")
+	assert.Empty(t, stderr.String())
+
+	assert.NoDirExists(t, filepath.Join(home, ".agents", "skills", "old-skill"))
+	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "new-skill", "SKILL.md"))
+}
+
 func TestSyncCommandContinuesPastFailingSource(t *testing.T) {
 	home := t.TempDir()
 	stateHome := t.TempDir()
@@ -178,6 +243,64 @@ func TestSyncCommandContinuesPastFailingSource(t *testing.T) {
 	assert.Contains(t, stdout.String(), "would update healthy (")
 	assert.Contains(t, stderr.String(), "sync failed")
 	assert.Contains(t, stderr.String(), badBareDir)
+}
+
+func TestSyncCommandSimplifiesAuthErrors(t *testing.T) {
+	home := t.TempDir()
+	stateHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/unauth.git"):
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("Repository not found."))
+		case strings.HasPrefix(r.URL.Path, "/forbid.git"):
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("Access denied."))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	lockPath, err := lockfile.DefaultPath()
+	require.NoError(t, err)
+	require.NoError(t, lockfile.Write(lockPath, lockfile.File{
+		Version: lockfile.CurrentVersion,
+		Skills: map[string]lockfile.Entry{
+			"private-one": {
+				Source:     "org/private-one",
+				SourceType: "github",
+				SourceURL:  srv.URL + "/unauth.git",
+			},
+			"private-two": {
+				Source:     "org/private-two",
+				SourceType: "github",
+				SourceURL:  srv.URL + "/forbid.git",
+			},
+		},
+	}))
+
+	var stdout, stderr bytes.Buffer
+	syncCmd := cli.New("v0.1.0")
+	syncCmd.SetOut(&stdout)
+	syncCmd.SetErr(&stderr)
+	syncCmd.SetArgs([]string{"sync", "--update", "--dry-run"})
+
+	err = syncCmd.ExecuteContext(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "2 error")
+
+	gotErr := stderr.String()
+	assert.Contains(t, gotErr, "org/private-one")
+	assert.Contains(t, gotErr, "401 Unauthorized")
+	assert.Contains(t, gotErr, "org/private-two")
+	assert.Contains(t, gotErr, "403 Forbidden")
+	assert.NotContains(t, gotErr, "unexpected requesting")
+	assert.NotContains(t, gotErr, "fetch skills from")
 }
 
 func initRepoWithSkill(t *testing.T, name, content string) (string, string) {

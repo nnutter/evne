@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 
 	"charm.land/log/v2"
 	"github.com/spf13/cobra"
@@ -24,7 +25,7 @@ func NewCommand() *cobra.Command {
 	cmd.Flags().Bool("dry-run", false, "Report skills that would be restored or updated without modifying disk")
 	cmd.Flags().Bool("update", false, "Fetch the latest revision from each source")
 	cmd.Flags().Bool("discover", false, "Discover new skills in synced sources and select which to install (requires --update)")
-	cmd.Flags().StringSlice("add-discovered", nil, "Automatically install newly discovered skills from the named source (repeatable, requires --update)")
+	cmd.Flags().StringSlice("add-discovered", nil, "Automatically install newly discovered skills and remove skills deleted from the named source (repeatable, requires --update)")
 	cmd.Flags().StringSlice("skill", nil, "Sync only the named skill (repeatable)")
 	cmd.Flags().StringSlice("source", nil, "Sync only installed skills from the named source (repeatable)")
 	_ = cmd.RegisterFlagCompletionFunc("add-discovered", skillselect.CompleteSourceFlag)
@@ -87,19 +88,21 @@ func parseSyncOptions(cmd *cobra.Command) (skills.SyncOptions, error) {
 			Skills:  skillNames,
 			Sources: sources,
 		},
-		SelectNewSkills: newSkillSelector(cmd.Context(), cmd.InOrStdin(), cmd.ErrOrStderr()),
+		SelectNewSkills:     newSkillSelector(cmd.Context(), "New skills in %s", cmd.InOrStdin(), cmd.ErrOrStderr()),
+		SelectRemovedSkills: newSkillSelector(cmd.Context(), "Remove skills deleted from %s", cmd.InOrStdin(), cmd.ErrOrStderr()),
 	}, nil
 }
 
 func newSkillSelector(
 	ctx context.Context,
+	titleFmt string,
 	in io.Reader,
 	out io.Writer,
 ) func(source string, names []string) ([]string, error) {
 	return func(src string, names []string) ([]string, error) {
 		selected, cancelled, err := skillselect.SelectMany(
 			ctx,
-			fmt.Sprintf("New skills in %s", src),
+			fmt.Sprintf(titleFmt, src),
 			names,
 			in,
 			out,
@@ -118,8 +121,12 @@ func printSyncReport(out io.Writer, report skills.SyncReport) {
 	for _, sk := range report.Skills {
 		printSyncSkill(out, sk)
 	}
-	for _, name := range report.Untracked {
-		log.Warn("untracked skill directory left untouched", "name", name)
+	if len(report.Untracked) > 0 {
+		log.Warn(
+			"untracked skill directories left untouched",
+			"count", len(report.Untracked),
+			"names", strings.Join(report.Untracked, ", "),
+		)
 	}
 	for _, syncErr := range report.Errors {
 		log.Error("sync failed", "target", syncErr.Target, "err", syncErr.Err)
@@ -140,6 +147,10 @@ func printSyncSkill(out io.Writer, sk skills.SyncSkillResult) {
 		_, _ = fmt.Fprintf(out, "installed %s (%s)\n", sk.Name, sk.Reason)
 	case skills.StatusNewAvailable:
 		_, _ = fmt.Fprintf(out, "new skill available %s (%s)\n", sk.Name, sk.Reason)
+	case skills.StatusRemoved:
+		_, _ = fmt.Fprintf(out, "removed %s (%s)\n", sk.Name, sk.Reason)
+	case skills.StatusRemovedUpstream:
+		_, _ = fmt.Fprintf(out, "removed upstream %s (%s)\n", sk.Name, sk.Reason)
 	case skills.StatusOK:
 		_, _ = fmt.Fprintf(out, "ok %s\n", sk.Name)
 	}

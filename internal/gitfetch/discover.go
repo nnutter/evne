@@ -2,6 +2,7 @@ package gitfetch
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"path"
 	"slices"
@@ -66,7 +67,13 @@ func discoverExplicitPaths(root *object.Tree, skillPaths []string) ([]discovered
 
 		t, err := treeAtPath(root, folderPath)
 		if err != nil {
+			if errors.Is(err, object.ErrDirectoryNotFound) || errors.Is(err, object.ErrEntryNotFound) {
+				continue
+			}
 			return nil, fmt.Errorf("locate skill folder %q: %w", folderPath, err)
+		}
+		if !hasSkillFile(t) {
+			continue
 		}
 		results = append(results, discoveredSkill{
 			folderPath: folderPath,
