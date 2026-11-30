@@ -548,3 +548,82 @@ func TestSyncAddDiscoveredAutoRemovesDeletedSkillsForMatchingSourceOnly(t *testi
 	assert.Contains(t, lock.Skills, "alpha-v2")
 	assert.Contains(t, lock.Skills, "beta")
 }
+
+func TestSyncUpdateSkipSources(t *testing.T) {
+	t.Parallel()
+
+	repoA := newUpdatableRepo(t, map[string]string{
+		"skills/alpha/SKILL.md": "---\nname: alpha\n---\n# Alpha v1\n",
+	})
+	repoB := newUpdatableRepo(t, map[string]string{
+		"skills/beta/SKILL.md": "---\nname: beta\n---\n# Beta v1\n",
+	})
+	repoC := newUpdatableRepo(t, map[string]string{
+		"skills/gamma/SKILL.md": "---\nname: gamma\n---\n# Gamma v1\n",
+	})
+
+	baseDir := t.TempDir()
+	paths := skills.Paths{
+		SkillsDir: filepath.Join(baseDir, ".agents", "skills"),
+		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
+	}
+
+	_, err := skills.Add(t.Context(), repoA.url, paths)
+	require.NoError(t, err)
+	_, err = skills.Add(t.Context(), repoB.url, paths)
+	require.NoError(t, err)
+	_, err = skills.Add(t.Context(), repoC.url, paths)
+	require.NoError(t, err)
+
+	// Break repoB so fetching it would fail, and push updates to repoA and repoC.
+	require.NoError(t, os.RemoveAll(repoB.bareDir))
+	repoA.commitAndPush(t, "Update alpha", map[string]string{
+		"skills/alpha/SKILL.md": "---\nname: alpha\n---\n# Alpha v2\n",
+	}, nil)
+	repoC.commitAndPush(t, "Update gamma", map[string]string{
+		"skills/gamma/SKILL.md": "---\nname: gamma\n---\n# Gamma v2\n",
+	}, nil)
+
+	// SkipSources requires Update.
+	_, err = skills.Sync(t.Context(), paths, skills.SyncOptions{
+		SkipSources: []string{repoA.url},
+	})
+	require.ErrorContains(t, err, "--update")
+
+	// Skipping repoA, broken repoB, and unmatched/blank entries updates only repoC without error.
+	report, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
+		Update:      true,
+		SkipSources: []string{repoA.url, repoB.url, "nobody/missing", "   "},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, report.Errors)
+	assert.Empty(t, report.Untracked)
+	require.Len(t, report.Skills, 1)
+	assert.Equal(t, "gamma", report.Skills[0].Name)
+	assert.Equal(t, skills.StatusUpdated, report.Skills[0].Status)
+
+	alphaBytes, err := os.ReadFile(filepath.Join(paths.SkillsDir, "alpha", "SKILL.md"))
+	require.NoError(t, err)
+	assert.Contains(t, string(alphaBytes), "Alpha v1")
+
+	gammaBytes, err := os.ReadFile(filepath.Join(paths.SkillsDir, "gamma", "SKILL.md"))
+	require.NoError(t, err)
+	assert.Contains(t, string(gammaBytes), "Gamma v2")
+
+	// SkipSources excludes matching sources even when explicitly selected by --source or --skill.
+	precedenceReport, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
+		Update: true,
+		Filter: skills.FilterOptions{
+			Sources: []string{repoA.url},
+			Skills:  []string{"beta"},
+		},
+		SkipSources: []string{repoA.url, repoB.url},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, precedenceReport.Errors)
+	assert.Empty(t, precedenceReport.Skills)
+
+	alphaBytes, err = os.ReadFile(filepath.Join(paths.SkillsDir, "alpha", "SKILL.md"))
+	require.NoError(t, err)
+	assert.Contains(t, string(alphaBytes), "Alpha v1")
+}

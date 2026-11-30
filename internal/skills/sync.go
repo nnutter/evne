@@ -50,6 +50,7 @@ type SyncOptions struct {
 	Update              bool
 	Discover            bool
 	AddDiscovered       []string
+	SkipSources         []string
 	Filter              FilterOptions
 	SelectNewSkills     func(source string, names []string) ([]string, error)
 	SelectRemovedSkills func(source string, names []string) ([]string, error)
@@ -100,10 +101,11 @@ type batchUpdatePolicy struct {
 
 // Sync verifies selected skills recorded in paths.LockPath against their
 // on-disk contents in paths.SkillsDir. When opts.Update is true, Sync fetches
-// the latest revision from each source, prompts to remove locked skills deleted
-// upstream via opts.SelectRemovedSkills (or removes them automatically when the
-// source matches opts.AddDiscovered), and when opts.Discover is true (or a
-// source matches opts.AddDiscovered), discovers uninstalled skills and installs
+// the latest revision from each source (excluding any matching
+// opts.SkipSources), prompts to remove locked skills deleted upstream via
+// opts.SelectRemovedSkills (or removes them automatically when the source
+// matches opts.AddDiscovered), and when opts.Discover is true (or a source
+// matches opts.AddDiscovered), discovers uninstalled skills and installs
 // auto-accepted or selected ones via opts.SelectNewSkills. Directories in
 // paths.SkillsDir that are not in the lock file are reported in
 // SyncReport.Untracked when unscoped.
@@ -208,6 +210,9 @@ func syncWithUpdates(
 	allowDiscover := len(opts.Filter.Skills) == 0
 
 	for _, batch := range batches {
+		if batchMatchesSources(batch, opts.SkipSources) {
+			continue
+		}
 		policy := makeBatchUpdatePolicy(allowDiscover, batch, opts)
 		updated, err := updateBatch(ctx, paths.SkillsDir, lock, batch, opts, policy, now, resultsByName, syncErrors)
 		if err != nil {
@@ -233,6 +238,9 @@ func validateSyncOptions(opts SyncOptions) error {
 	}
 	if len(opts.AddDiscovered) > 0 {
 		return errors.New("--discover and --add-discovered require --update")
+	}
+	if len(opts.SkipSources) > 0 {
+		return errors.New("--skip-source requires --update")
 	}
 	return nil
 }
@@ -270,6 +278,9 @@ func batchMatchesSources(batch restoreGroupBatch, rawSources []string) bool {
 	entry := batch.targets[0].entry
 	for _, raw := range rawSources {
 		query := strings.TrimSpace(raw)
+		if query == "" {
+			continue
+		}
 		parsed, err := source.Parse(query)
 		if entryMatchesSource(entry, query, parsed, err == nil) {
 			return true
