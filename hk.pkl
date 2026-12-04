@@ -2,10 +2,10 @@
 // Both package paths name the same hk-config version, and that version must
 // target the hk pin in mise.toml. Use the latest published hk-config release.
 amends
-  "package://github.com/nnutter/hk-config/releases/download/v2.14.0-1/hk-config@2.14.0-1#/Config.pkl"
+  "package://github.com/nnutter/hk-config/releases/download/v2.15.0-3/hk-config@2.15.0-3#/Config.pkl"
 
 import
-  "package://github.com/nnutter/hk-config/releases/download/v2.14.0-1/hk-config@2.14.0-1#/Hooks.pkl"
+  "package://github.com/nnutter/hk-config/releases/download/v2.15.0-3/hk-config@2.15.0-3#/Hooks.pkl"
   as Hooks
 
 // The templates build the check, fix, pre-commit, and commit-msg hooks, and
