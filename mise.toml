@@ -13,10 +13,10 @@ shfmt = "latest"
 tombi = "latest"
 yamlfmt = "latest"
 # Use the mise default release age except for these first-party tools.
-"github:nnutter/constable" = { version = "latest", "minimum_release_age" = "0" }
-"github:nnutter/fracture" = { version = "latest", "minimum_release_age" = "0" }
-"github:nnutter/mdlint" = { version = "latest", "minimum_release_age" = "0" }
-"github:nnutter/timber" = { version = "latest", "minimum_release_age" = "0" }
+"github:nnutter/constable" = { version = "latest", minimum_release_age = "0" }
+"github:nnutter/fracture" = { version = "latest", minimum_release_age = "0" }
+"github:nnutter/mdlint" = { version = "latest", minimum_release_age = "0" }
+"github:nnutter/timber" = { version = "latest", minimum_release_age = "0" }
 "github:securego/gosec" = "latest"
 # Keep the go: backend because prebuilt gohawk binaries panic when built with an
 # older Go toolchain than the one compiling this module.
