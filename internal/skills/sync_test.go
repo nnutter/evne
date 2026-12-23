@@ -74,7 +74,7 @@ func TestSyncReconcilesMissingDriftedAndUntrackedSkills(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repoURL, paths, skills.AddOptions{})
+	_, err := skills.Add(t.Context(), repoURL, paths, skills.AddOptions{AllowNonGitHub: true})
 	require.NoError(t, err)
 
 	// 1. Delete alpha completely (missing).
@@ -166,9 +166,9 @@ func TestSyncFiltersBySkillAndSource(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repoA, paths, skills.AddOptions{})
+	_, err := skills.Add(t.Context(), repoA, paths, skills.AddOptions{AllowNonGitHub: true})
 	require.NoError(t, err)
-	_, err = skills.Add(t.Context(), repoB, paths, skills.AddOptions{})
+	_, err = skills.Add(t.Context(), repoB, paths, skills.AddOptions{AllowNonGitHub: true})
 	require.NoError(t, err)
 
 	// Tamper with both skills and add an untracked directory.
@@ -216,7 +216,7 @@ func TestSyncUpdatePullsChangesAndPromptsForNewSkills(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repo.url, paths, skills.AddOptions{})
+	_, err := skills.Add(t.Context(), repo.url, paths, skills.AddOptions{AllowNonGitHub: true})
 	require.NoError(t, err)
 
 	// Push an update to alpha and add two new skills: gamma and delta.
@@ -228,8 +228,9 @@ func TestSyncUpdatePullsChangesAndPromptsForNewSkills(t *testing.T) {
 
 	// Without --discover, update only checks already-installed skills.
 	noDiscoverReport, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
-		DryRun: true,
-		Update: true,
+		DryRun:         true,
+		Update:         true,
+		AllowNonGitHub: true,
 	})
 	require.NoError(t, err)
 	require.Len(t, noDiscoverReport.Skills, 2)
@@ -240,9 +241,10 @@ func TestSyncUpdatePullsChangesAndPromptsForNewSkills(t *testing.T) {
 
 	// Dry-run with --discover reports pending update and newly available skills without installing.
 	dryReport, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
-		DryRun:   true,
-		Update:   true,
-		Discover: true,
+		DryRun:         true,
+		Update:         true,
+		Discover:       true,
+		AllowNonGitHub: true,
 	})
 	require.NoError(t, err)
 	require.Len(t, dryReport.Skills, 4)
@@ -259,8 +261,9 @@ func TestSyncUpdatePullsChangesAndPromptsForNewSkills(t *testing.T) {
 	var promptedSources []string
 	var promptedNames [][]string
 	report, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
-		Update:   true,
-		Discover: true,
+		Update:         true,
+		Discover:       true,
+		AllowNonGitHub: true,
 		SelectNewSkills: func(src string, names []string) ([]string, error) {
 			promptedSources = append(promptedSources, src)
 			promptedNames = append(promptedNames, names)
@@ -308,9 +311,9 @@ func TestSyncAddDiscoveredAutoInstallsMatchingSourceOnly(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repoA.url, paths, skills.AddOptions{})
+	_, err := skills.Add(t.Context(), repoA.url, paths, skills.AddOptions{AllowNonGitHub: true})
 	require.NoError(t, err)
-	_, err = skills.Add(t.Context(), repoB.url, paths, skills.AddOptions{})
+	_, err = skills.Add(t.Context(), repoB.url, paths, skills.AddOptions{AllowNonGitHub: true})
 	require.NoError(t, err)
 
 	repoA.commitAndPush(t, "Add new skill in A", map[string]string{
@@ -322,8 +325,9 @@ func TestSyncAddDiscoveredAutoInstallsMatchingSourceOnly(t *testing.T) {
 
 	selectorCalled := false
 	report, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
-		Update:        true,
-		AddDiscovered: []string{repoA.url},
+		Update:         true,
+		AllowNonGitHub: true,
+		AddDiscovered:  []string{repoA.url},
 		SelectNewSkills: func(_ string, _ []string) ([]string, error) {
 			selectorCalled = true
 			return nil, nil
@@ -361,9 +365,9 @@ func TestSyncContinuesPastFailingSource(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), badRepo.url, paths, skills.AddOptions{})
+	_, err := skills.Add(t.Context(), badRepo.url, paths, skills.AddOptions{AllowNonGitHub: true})
 	require.NoError(t, err)
-	_, err = skills.Add(t.Context(), goodRepo.url, paths, skills.AddOptions{})
+	_, err = skills.Add(t.Context(), goodRepo.url, paths, skills.AddOptions{AllowNonGitHub: true})
 	require.NoError(t, err)
 
 	// Break badRepo so fetching from it fails, and push an update to goodRepo.
@@ -375,8 +379,9 @@ func TestSyncContinuesPastFailingSource(t *testing.T) {
 	wantTarget := strings.TrimSuffix(badRepo.url, ".git")
 
 	dryReport, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
-		DryRun: true,
-		Update: true,
+		DryRun:         true,
+		Update:         true,
+		AllowNonGitHub: true,
 	})
 	require.NoError(t, err)
 	require.Len(t, dryReport.Errors, 1)
@@ -387,7 +392,8 @@ func TestSyncContinuesPastFailingSource(t *testing.T) {
 	assert.Equal(t, skills.StatusNeedsUpdate, dryReport.Skills[0].Status)
 
 	updateReport, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
-		Update: true,
+		Update:         true,
+		AllowNonGitHub: true,
 	})
 	require.NoError(t, err)
 	require.Len(t, updateReport.Errors, 1)
@@ -430,7 +436,7 @@ func TestSyncUpdatePromptsForRemovedSkills(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repo.url, paths, skills.AddOptions{})
+	_, err := skills.Add(t.Context(), repo.url, paths, skills.AddOptions{AllowNonGitHub: true})
 	require.NoError(t, err)
 
 	// Remove beta and rename gamma upstream while updating alpha.
@@ -441,8 +447,9 @@ func TestSyncUpdatePromptsForRemovedSkills(t *testing.T) {
 
 	// Dry-run reports removed upstream skills without modifying disk or lockfile.
 	dryReport, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
-		DryRun: true,
-		Update: true,
+		DryRun:         true,
+		Update:         true,
+		AllowNonGitHub: true,
 	})
 	require.NoError(t, err)
 	assert.Empty(t, dryReport.Errors)
@@ -458,7 +465,8 @@ func TestSyncUpdatePromptsForRemovedSkills(t *testing.T) {
 	var promptedSources []string
 	var promptedNames [][]string
 	report, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
-		Update: true,
+		Update:         true,
+		AllowNonGitHub: true,
 		SelectRemovedSkills: func(src string, names []string) ([]string, error) {
 			promptedSources = append(promptedSources, src)
 			promptedNames = append(promptedNames, names)
@@ -503,9 +511,9 @@ func TestSyncAddDiscoveredAutoRemovesDeletedSkillsForMatchingSourceOnly(t *testi
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repoA.url, paths, skills.AddOptions{})
+	_, err := skills.Add(t.Context(), repoA.url, paths, skills.AddOptions{AllowNonGitHub: true})
 	require.NoError(t, err)
-	_, err = skills.Add(t.Context(), repoB.url, paths, skills.AddOptions{})
+	_, err = skills.Add(t.Context(), repoB.url, paths, skills.AddOptions{AllowNonGitHub: true})
 	require.NoError(t, err)
 
 	// Rename alpha in repoA and remove beta in repoB.
@@ -517,8 +525,9 @@ func TestSyncAddDiscoveredAutoRemovesDeletedSkillsForMatchingSourceOnly(t *testi
 	var promptedSources []string
 	var promptedNames [][]string
 	report, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
-		Update:        true,
-		AddDiscovered: []string{repoA.url},
+		Update:         true,
+		AllowNonGitHub: true,
+		AddDiscovered:  []string{repoA.url},
 		SelectRemovedSkills: func(src string, names []string) ([]string, error) {
 			promptedSources = append(promptedSources, src)
 			promptedNames = append(promptedNames, names)
@@ -568,11 +577,11 @@ func TestSyncUpdateSkipSources(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repoA.url, paths, skills.AddOptions{})
+	_, err := skills.Add(t.Context(), repoA.url, paths, skills.AddOptions{AllowNonGitHub: true})
 	require.NoError(t, err)
-	_, err = skills.Add(t.Context(), repoB.url, paths, skills.AddOptions{})
+	_, err = skills.Add(t.Context(), repoB.url, paths, skills.AddOptions{AllowNonGitHub: true})
 	require.NoError(t, err)
-	_, err = skills.Add(t.Context(), repoC.url, paths, skills.AddOptions{})
+	_, err = skills.Add(t.Context(), repoC.url, paths, skills.AddOptions{AllowNonGitHub: true})
 	require.NoError(t, err)
 
 	// Break repoB so fetching it would fail, and push updates to repoA and repoC.
@@ -592,8 +601,9 @@ func TestSyncUpdateSkipSources(t *testing.T) {
 
 	// Skipping repoA, broken repoB, and unmatched/blank entries updates only repoC without error.
 	report, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
-		Update:      true,
-		SkipSources: []string{repoA.url, repoB.url, "nobody/missing", "   "},
+		Update:         true,
+		AllowNonGitHub: true,
+		SkipSources:    []string{repoA.url, repoB.url, "nobody/missing", "   "},
 	})
 	require.NoError(t, err)
 	assert.Empty(t, report.Errors)

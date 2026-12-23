@@ -76,7 +76,7 @@ func TestDiffCommandShowsDiffColorAndWithUpdate(t *testing.T) {
 	addCmd := cli.New("v0.1.0")
 	addCmd.SetOut(new(bytes.Buffer))
 	addCmd.SetErr(new(bytes.Buffer))
-	addCmd.SetArgs([]string{"add", "file://" + bareDir})
+	addCmd.SetArgs([]string{"add", "--allow-non-github", "file://" + bareDir})
 	require.NoError(t, addCmd.ExecuteContext(t.Context()))
 
 	// Verify shell completion lists matching locked skill names.
@@ -155,6 +155,14 @@ func TestDiffCommandShowsDiffColorAndWithUpdate(t *testing.T) {
 	err := badCmd.ExecuteContext(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid --color")
+
+	// --min-age requires --with-update.
+	minAgeCmd := cli.New("v0.1.0")
+	minAgeCmd.SetOut(new(bytes.Buffer))
+	minAgeCmd.SetErr(new(bytes.Buffer))
+	minAgeCmd.SetArgs([]string{"diff", "--min-age", "0", "deep-research"})
+	err = minAgeCmd.ExecuteContext(t.Context())
+	require.ErrorContains(t, err, "--with-update")
 }
 
 func runGit(t *testing.T, dir string, args ...string) {

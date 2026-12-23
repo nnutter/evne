@@ -43,7 +43,7 @@ func TestSyncCommandRestoresDriftedSkillAndWarnsOnUntracked(t *testing.T) {
 	addCmd := cli.New("v0.1.0")
 	addCmd.SetOut(new(bytes.Buffer))
 	addCmd.SetErr(new(bytes.Buffer))
-	addCmd.SetArgs([]string{"add", "file://" + bareDir})
+	addCmd.SetArgs([]string{"add", "--allow-non-github", "file://" + bareDir})
 	require.NoError(t, addCmd.ExecuteContext(t.Context()))
 
 	// Tamper with installed skill and create untracked skills.
@@ -101,7 +101,7 @@ func TestSyncCommandUpdateAndPromptForNewSkill(t *testing.T) {
 	addCmd := cli.New("v0.1.0")
 	addCmd.SetOut(new(bytes.Buffer))
 	addCmd.SetErr(new(bytes.Buffer))
-	addCmd.SetArgs([]string{"add", "file://" + bareDir})
+	addCmd.SetArgs([]string{"add", "--allow-non-github", "file://" + bareDir})
 	require.NoError(t, addCmd.ExecuteContext(t.Context()))
 
 	// Update demo and add a new skill in the upstream repo.
@@ -122,7 +122,7 @@ func TestSyncCommandUpdateAndPromptForNewSkill(t *testing.T) {
 	dryCmd := cli.New("v0.1.0")
 	dryCmd.SetOut(&dryOut)
 	dryCmd.SetErr(&dryErr)
-	dryCmd.SetArgs([]string{"sync", "--update", "--discover", "--dry-run", "--source", "file://" + bareDir})
+	dryCmd.SetArgs([]string{"sync", "--update", "--discover", "--dry-run", "--allow-non-github", "--source", "file://" + bareDir})
 
 	require.NoError(t, dryCmd.ExecuteContext(t.Context()))
 	assert.Contains(t, dryOut.String(), "would update demo (")
@@ -134,7 +134,7 @@ func TestSyncCommandUpdateAndPromptForNewSkill(t *testing.T) {
 	syncCmd.SetOut(&stdout)
 	syncCmd.SetErr(&stderr)
 	syncCmd.SetArgs([]string{
-		"sync", "--update",
+		"sync", "--update", "--allow-non-github",
 		"--source", "file://" + bareDir,
 		"--add-discovered", "file://" + bareDir,
 	})
@@ -160,7 +160,7 @@ func TestSyncCommandHandlesRenamedUpstreamSkill(t *testing.T) {
 	addCmd := cli.New("v0.1.0")
 	addCmd.SetOut(new(bytes.Buffer))
 	addCmd.SetErr(new(bytes.Buffer))
-	addCmd.SetArgs([]string{"add", "file://" + bareDir})
+	addCmd.SetArgs([]string{"add", "--allow-non-github", "file://" + bareDir})
 	require.NoError(t, addCmd.ExecuteContext(t.Context()))
 
 	// Rename old-skill to new-skill upstream.
@@ -177,7 +177,7 @@ func TestSyncCommandHandlesRenamedUpstreamSkill(t *testing.T) {
 	dryCmd := cli.New("v0.1.0")
 	dryCmd.SetOut(&dryOut)
 	dryCmd.SetErr(&dryErr)
-	dryCmd.SetArgs([]string{"sync", "--update", "--dry-run", "--source", "file://" + bareDir})
+	dryCmd.SetArgs([]string{"sync", "--update", "--dry-run", "--allow-non-github", "--source", "file://" + bareDir})
 
 	require.NoError(t, dryCmd.ExecuteContext(t.Context()))
 	assert.Contains(t, dryOut.String(), "removed upstream old-skill (")
@@ -190,7 +190,7 @@ func TestSyncCommandHandlesRenamedUpstreamSkill(t *testing.T) {
 	syncCmd.SetOut(&stdout)
 	syncCmd.SetErr(&stderr)
 	syncCmd.SetArgs([]string{
-		"sync", "--update",
+		"sync", "--update", "--allow-non-github",
 		"--source", "file://" + bareDir,
 		"--add-discovered", "file://" + bareDir,
 	})
@@ -217,7 +217,7 @@ func TestSyncCommandContinuesPastFailingSource(t *testing.T) {
 		addCmd := cli.New("v0.1.0")
 		addCmd.SetOut(new(bytes.Buffer))
 		addCmd.SetErr(new(bytes.Buffer))
-		addCmd.SetArgs([]string{"add", "file://" + bareDir})
+		addCmd.SetArgs([]string{"add", "--allow-non-github", "file://" + bareDir})
 		require.NoError(t, addCmd.ExecuteContext(t.Context()))
 	}
 
@@ -235,7 +235,7 @@ func TestSyncCommandContinuesPastFailingSource(t *testing.T) {
 	syncCmd := cli.New("v0.1.0")
 	syncCmd.SetOut(&stdout)
 	syncCmd.SetErr(&stderr)
-	syncCmd.SetArgs([]string{"sync", "--update", "--dry-run"})
+	syncCmd.SetArgs([]string{"sync", "--update", "--dry-run", "--allow-non-github"})
 
 	err := syncCmd.ExecuteContext(t.Context())
 	require.Error(t, err)
@@ -288,7 +288,7 @@ func TestSyncCommandSimplifiesAuthErrors(t *testing.T) {
 	syncCmd := cli.New("v0.1.0")
 	syncCmd.SetOut(&stdout)
 	syncCmd.SetErr(&stderr)
-	syncCmd.SetArgs([]string{"sync", "--update", "--dry-run"})
+	syncCmd.SetArgs([]string{"sync", "--update", "--dry-run", "--min-age", "0"})
 
 	err = syncCmd.ExecuteContext(t.Context())
 	require.Error(t, err)
@@ -317,7 +317,7 @@ func TestSyncCommandSkipSourceAndCompletion(t *testing.T) {
 		addCmd := cli.New("v0.1.0")
 		addCmd.SetOut(new(bytes.Buffer))
 		addCmd.SetErr(new(bytes.Buffer))
-		addCmd.SetArgs([]string{"add", "file://" + bareDir})
+		addCmd.SetArgs([]string{"add", "--allow-non-github", "file://" + bareDir})
 		require.NoError(t, addCmd.ExecuteContext(t.Context()))
 	}
 
@@ -353,7 +353,7 @@ func TestSyncCommandSkipSourceAndCompletion(t *testing.T) {
 	syncCmd.SetOut(&stdout)
 	syncCmd.SetErr(&stderr)
 	syncCmd.SetArgs([]string{
-		"sync", "--update",
+		"sync", "--update", "--allow-non-github",
 		"--skip-source", "file://" + badBareDir,
 		"--skip-source", "file://" + skippedBareDir,
 	})
@@ -381,6 +381,75 @@ func TestSyncCommandSkipSourceAndCompletion(t *testing.T) {
 	require.NoError(t, compCmd.ExecuteContext(t.Context()))
 	assert.Contains(t, compOut.String(), strings.TrimSuffix("file://"+healthyBareDir, ".git"))
 	assert.Contains(t, compOut.String(), strings.TrimSuffix("file://"+skippedBareDir, ".git"))
+}
+
+func TestSyncCommandPolicyFlagsAndNonGitHubApproval(t *testing.T) {
+	home := t.TempDir()
+	stateHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+
+	workDir, bareDir := initRepoWithSkill(t, "demo", "---\nname: demo\n---\n# v1\n")
+
+	addCmd := cli.New("v0.1.0")
+	addCmd.SetOut(new(bytes.Buffer))
+	addCmd.SetErr(new(bytes.Buffer))
+	addCmd.SetArgs([]string{"add", "--allow-non-github", "file://" + bareDir})
+	require.NoError(t, addCmd.ExecuteContext(t.Context()))
+
+	// --min-age and --allow-non-github require --update.
+	minAgeCmd := cli.New("v0.1.0")
+	minAgeCmd.SetOut(new(bytes.Buffer))
+	minAgeCmd.SetErr(new(bytes.Buffer))
+	minAgeCmd.SetArgs([]string{"sync", "--min-age", "0"})
+	err := minAgeCmd.ExecuteContext(t.Context())
+	require.ErrorContains(t, err, "--update")
+
+	allowCmd := cli.New("v0.1.0")
+	allowCmd.SetOut(new(bytes.Buffer))
+	allowCmd.SetErr(new(bytes.Buffer))
+	allowCmd.SetArgs([]string{"sync", "--allow-non-github"})
+	err = allowCmd.ExecuteContext(t.Context())
+	require.ErrorContains(t, err, "--update")
+
+	// Push v2 upstream.
+	require.NoError(t, os.WriteFile(
+		filepath.Join(workDir, "skills", "demo", "SKILL.md"),
+		[]byte("---\nname: demo\n---\n# v2\n"),
+		0o600,
+	))
+	runGit(t, workDir, "add", "-A")
+	runGit(t, workDir, "commit", "-q", "-m", "Update demo")
+	runGit(t, workDir, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+	// Declining prompt skips updating the non-GitHub source.
+	var declineOut, declineErr bytes.Buffer
+	declineCmd := cli.New("v0.1.0")
+	declineCmd.SetIn(strings.NewReader("n\n"))
+	declineCmd.SetOut(&declineOut)
+	declineCmd.SetErr(&declineErr)
+	declineCmd.SetArgs([]string{"sync", "--update", "--source", "file://" + bareDir})
+	require.NoError(t, declineCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, declineOut.String(), "skipped demo")
+	assert.Contains(t, declineErr.String(), "Non-GitHub source")
+
+	stillV1, err := os.ReadFile(filepath.Join(home, ".agents", "skills", "demo", "SKILL.md"))
+	require.NoError(t, err)
+	assert.Contains(t, string(stillV1), "# v1")
+
+	// Accepting prompt applies the update.
+	var acceptOut bytes.Buffer
+	acceptCmd := cli.New("v0.1.0")
+	acceptCmd.SetIn(strings.NewReader("y\n"))
+	acceptCmd.SetOut(&acceptOut)
+	acceptCmd.SetErr(new(bytes.Buffer))
+	acceptCmd.SetArgs([]string{"sync", "--update", "--source", "file://" + bareDir})
+	require.NoError(t, acceptCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, acceptOut.String(), "updated demo")
+
+	nowV2, err := os.ReadFile(filepath.Join(home, ".agents", "skills", "demo", "SKILL.md"))
+	require.NoError(t, err)
+	assert.Contains(t, string(nowV2), "# v2")
 }
 
 func initRepoWithSkill(t *testing.T, name, content string) (string, string) {

@@ -50,12 +50,61 @@ func TestAddCommandInstallsFromRepository(t *testing.T) {
 	cmd := cli.New("v0.1.0")
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
-	cmd.SetArgs([]string{"add", "file://" + bareDir})
+	cmd.SetArgs([]string{"add", "--allow-non-github", "file://" + bareDir})
 
 	require.NoError(t, cmd.ExecuteContext(t.Context()))
 	assert.Contains(t, stdout.String(), "Installed demo")
 	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "demo", "SKILL.md"))
 	assert.FileExists(t, filepath.Join(stateHome, "skills", ".skill-lock.json"))
+}
+
+func TestAddCommandNonGitHubRequiresApproval(t *testing.T) {
+	home := t.TempDir()
+	stateHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+
+	workDir := t.TempDir()
+	runGit(t, workDir, "init", "-q", "-b", "main")
+	runGit(t, workDir, "config", "user.name", "Test User")
+	runGit(t, workDir, "config", "user.email", "test@example.com")
+	skillFile := filepath.Join(workDir, "skills", "demo", "SKILL.md")
+	require.NoError(t, os.MkdirAll(filepath.Dir(skillFile), 0o750))
+	require.NoError(t, os.WriteFile(skillFile, []byte("---\nname: demo\n---\n# Demo\n"), 0o600))
+	runGit(t, workDir, "add", ".")
+	runGit(t, workDir, "commit", "-q", "-m", "Add demo skill")
+	bareDir := filepath.Join(t.TempDir(), "demo.git")
+	runGit(t, workDir, "clone", "-q", "--bare", workDir, bareDir)
+
+	// Declining prompt fails without installing.
+	var declineErr bytes.Buffer
+	declineCmd := cli.New("v0.1.0")
+	declineCmd.SetIn(strings.NewReader("n\n"))
+	declineCmd.SetOut(new(bytes.Buffer))
+	declineCmd.SetErr(&declineErr)
+	declineCmd.SetArgs([]string{"add", "file://" + bareDir})
+	err := declineCmd.ExecuteContext(t.Context())
+	require.ErrorContains(t, err, "not approved")
+	assert.Contains(t, declineErr.String(), "Non-GitHub source")
+	assert.NoDirExists(t, filepath.Join(home, ".agents", "skills", "demo"))
+
+	// Accepting prompt installs the skill.
+	var acceptOut bytes.Buffer
+	acceptCmd := cli.New("v0.1.0")
+	acceptCmd.SetIn(strings.NewReader("y\n"))
+	acceptCmd.SetOut(&acceptOut)
+	acceptCmd.SetErr(new(bytes.Buffer))
+	acceptCmd.SetArgs([]string{"add", "file://" + bareDir})
+	require.NoError(t, acceptCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, acceptOut.String(), "Installed demo")
+
+	// Negative --min-age is rejected.
+	badCmd := cli.New("v0.1.0")
+	badCmd.SetOut(new(bytes.Buffer))
+	badCmd.SetErr(new(bytes.Buffer))
+	badCmd.SetArgs([]string{"add", "--min-age", "-1d", "file://" + bareDir})
+	err = badCmd.ExecuteContext(t.Context())
+	require.ErrorContains(t, err, "invalid --min-age")
 }
 
 func runGit(t *testing.T, dir string, args ...string) {
