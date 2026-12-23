@@ -31,6 +31,7 @@ func TestDiffCommandRejectsExtraArgs(t *testing.T) {
 func TestDiffCommandNoArgWithEmptyLockFileReturnsError(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	var stdout, stderr bytes.Buffer
 	cmd := cli.New("v0.1.0")
@@ -48,6 +49,7 @@ func TestDiffCommandShowsDiffColorAndWithUpdate(t *testing.T) {
 	stateHome := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	workDir := t.TempDir()
 	runGit(t, workDir, "init", "-q", "-b", "main")
@@ -76,7 +78,7 @@ func TestDiffCommandShowsDiffColorAndWithUpdate(t *testing.T) {
 	addCmd := cli.New("v0.1.0")
 	addCmd.SetOut(new(bytes.Buffer))
 	addCmd.SetErr(new(bytes.Buffer))
-	addCmd.SetArgs([]string{"add", "file://" + bareDir})
+	addCmd.SetArgs([]string{"add", "--allow-non-github", "file://" + bareDir})
 	require.NoError(t, addCmd.ExecuteContext(t.Context()))
 
 	// Verify shell completion lists matching locked skill names.
@@ -155,6 +157,27 @@ func TestDiffCommandShowsDiffColorAndWithUpdate(t *testing.T) {
 	err := badCmd.ExecuteContext(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid --color")
+
+	// --min-age requires --with-update.
+	minAgeCmd := cli.New("v0.1.0")
+	minAgeCmd.SetOut(new(bytes.Buffer))
+	minAgeCmd.SetErr(new(bytes.Buffer))
+	minAgeCmd.SetArgs([]string{"diff", "--min-age", "0", "deep-research"})
+	err = minAgeCmd.ExecuteContext(t.Context())
+	require.ErrorContains(t, err, "--with-update")
+
+	// Invalid config.toml fails closed on --with-update.
+	badCfgHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", badCfgHome)
+	badCfgPath := filepath.Join(badCfgHome, "evne", "config.toml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(badCfgPath), 0o750))
+	require.NoError(t, os.WriteFile(badCfgPath, []byte("[settings\n"), 0o600))
+	cfgFailCmd := cli.New("v0.1.0")
+	cfgFailCmd.SetOut(new(bytes.Buffer))
+	cfgFailCmd.SetErr(new(bytes.Buffer))
+	cfgFailCmd.SetArgs([]string{"diff", "--with-update", "deep-research"})
+	err = cfgFailCmd.ExecuteContext(t.Context())
+	require.ErrorContains(t, err, "parse config")
 }
 
 func runGit(t *testing.T, dir string, args ...string) {

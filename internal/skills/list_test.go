@@ -26,7 +26,7 @@ func TestListReportsSyncStatusCommitAndSource(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	installed, err := skills.Add(t.Context(), repoURL, paths)
+	installed, err := skills.Add(t.Context(), repoURL, paths, skills.AddOptions{AllowNonGitHub: true})
 	require.NoError(t, err)
 	require.Len(t, installed, 3)
 
@@ -78,7 +78,7 @@ func TestListCheckAndCheckDetailedReportUpdatesAndDeltas(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repo.url, paths)
+	_, err := skills.Add(t.Context(), repo.url, paths, skills.AddOptions{AllowNonGitHub: true})
 	require.NoError(t, err)
 
 	// Update alpha upstream (modify SKILL.md and add notes.md), leave beta unchanged.

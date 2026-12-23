@@ -6,11 +6,15 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"charm.land/log/v2"
 	"github.com/spf13/cobra"
 
+	"github.com/nnutter/evne/internal/cli/approval"
 	"github.com/nnutter/evne/internal/cli/skillselect"
+	"github.com/nnutter/evne/internal/config"
+	"github.com/nnutter/evne/internal/githubmeta"
 	"github.com/nnutter/evne/internal/skills"
 )
 
@@ -29,6 +33,9 @@ func NewCommand() *cobra.Command {
 	cmd.Flags().StringSlice("skill", nil, "Sync only the named skill (repeatable)")
 	cmd.Flags().StringSlice("skip-source", nil, "Skip updating skills from the named source (repeatable, requires --update)")
 	cmd.Flags().StringSlice("source", nil, "Sync only installed skills from the named source (repeatable)")
+	cmd.Flags().String("min-age", "7d", "Minimum age for GitHub repositories and commits (requires --update)")
+	cmd.Flags().Bool("allow-non-github", false, "Allow updating from non-GitHub sources without interactive approval (requires --update)")
+	cmd.Flags().Bool("allow-extra-files", false, "Allow non-SKILL.md file changes without interactive approval (requires --update)")
 	_ = cmd.RegisterFlagCompletionFunc("add-discovered", skillselect.CompleteSourceFlag)
 	_ = cmd.RegisterFlagCompletionFunc("skill", skillselect.CompleteSkillFlag)
 	_ = cmd.RegisterFlagCompletionFunc("skip-source", skillselect.CompleteSourceFlag)
@@ -54,6 +61,13 @@ func runSync(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("sync completed with %d error(s)", len(report.Errors))
 	}
 	return nil
+}
+
+type syncPolicyFlags struct {
+	minAge          time.Duration
+	minAgeForSource func(source string) time.Duration
+	allowNonGitHub  bool
+	allowExtraFiles bool
 }
 
 func parseSyncOptions(cmd *cobra.Command) (skills.SyncOptions, error) {
@@ -85,19 +99,85 @@ func parseSyncOptions(cmd *cobra.Command) (skills.SyncOptions, error) {
 	if err != nil {
 		return skills.SyncOptions{}, err
 	}
+	policyFlags, err := parseSyncPolicyFlags(cmd, update)
+	if err != nil {
+		return skills.SyncOptions{}, err
+	}
 	return skills.SyncOptions{
-		DryRun:        dryRun,
-		Update:        update,
-		Discover:      discover,
-		AddDiscovered: addDiscovered,
-		SkipSources:   skipSources,
+		DryRun:          dryRun,
+		Update:          update,
+		Discover:        discover,
+		AddDiscovered:   addDiscovered,
+		SkipSources:     skipSources,
+		MinAge:          policyFlags.minAge,
+		MinAgeForSource: policyFlags.minAgeForSource,
+		AllowNonGitHub:  policyFlags.allowNonGitHub,
+		AllowExtraFiles: policyFlags.allowExtraFiles,
 		Filter: skills.FilterOptions{
 			Skills:  skillNames,
 			Sources: sources,
 		},
+		ApproveNonGitHub: func(req skills.NonGitHubSourceRequest) (bool, error) {
+			return approval.ConfirmNonGitHub(cmd.InOrStdin(), cmd.ErrOrStderr(), req.Source, req.URL, req.Action)
+		},
+		ApproveExtraFiles: func(req skills.ExtraFilesRequest) (bool, error) {
+			return approval.ConfirmExtraFiles(cmd.InOrStdin(), cmd.ErrOrStderr(), req)
+		},
 		SelectNewSkills:     newSkillSelector(cmd.Context(), "New skills in %s", cmd.InOrStdin(), cmd.ErrOrStderr()),
 		SelectRemovedSkills: newSkillSelector(cmd.Context(), "Remove skills deleted from %s", cmd.InOrStdin(), cmd.ErrOrStderr()),
 	}, nil
+}
+
+func parseSyncPolicyFlags(cmd *cobra.Command, update bool) (syncPolicyFlags, error) {
+	if !update {
+		return syncPolicyFlags{}, rejectUpdateOnlyPolicyFlags(cmd)
+	}
+	minAge, minAgeForSource, err := resolveSyncMinAge(cmd)
+	if err != nil {
+		return syncPolicyFlags{}, err
+	}
+	allowNonGitHub, err := cmd.Flags().GetBool("allow-non-github")
+	if err != nil {
+		return syncPolicyFlags{}, err
+	}
+	allowExtraFiles, err := cmd.Flags().GetBool("allow-extra-files")
+	if err != nil {
+		return syncPolicyFlags{}, err
+	}
+	return syncPolicyFlags{
+		minAge:          minAge,
+		minAgeForSource: minAgeForSource,
+		allowNonGitHub:  allowNonGitHub,
+		allowExtraFiles: allowExtraFiles,
+	}, nil
+}
+
+func resolveSyncMinAge(cmd *cobra.Command) (time.Duration, func(string) time.Duration, error) {
+	if cmd.Flags().Changed("min-age") {
+		minAgeStr, err := cmd.Flags().GetString("min-age")
+		if err != nil {
+			return 0, nil, err
+		}
+		minAge, err := githubmeta.ParseDuration(minAgeStr)
+		if err != nil {
+			return 0, nil, fmt.Errorf("invalid --min-age: %w", err)
+		}
+		return minAge, nil, nil
+	}
+	cfg, err := config.LoadDefault()
+	if err != nil {
+		return 0, nil, err
+	}
+	return 0, cfg.MinAgeForSource, nil
+}
+
+func rejectUpdateOnlyPolicyFlags(cmd *cobra.Command) error {
+	for _, flag := range []string{"min-age", "allow-non-github", "allow-extra-files"} {
+		if cmd.Flags().Changed(flag) {
+			return fmt.Errorf("--%s requires --update", flag)
+		}
+	}
+	return nil
 }
 
 func newSkillSelector(
@@ -140,25 +220,27 @@ func printSyncReport(out io.Writer, report skills.SyncReport) {
 	}
 }
 
+var syncStatusLabels = map[skills.SyncStatus]string{
+	skills.StatusRestored:        "restored",
+	skills.StatusNeedsRestore:    "would restore",
+	skills.StatusUpdated:         "updated",
+	skills.StatusNeedsUpdate:     "would update",
+	skills.StatusInstalled:       "installed",
+	skills.StatusNewAvailable:    "new skill available",
+	skills.StatusRemoved:         "removed",
+	skills.StatusRemovedUpstream: "removed upstream",
+	skills.StatusDelayed:         "delayed",
+	skills.StatusSkipped:         "skipped",
+}
+
 func printSyncSkill(out io.Writer, sk skills.SyncSkillResult) {
-	switch sk.Status {
-	case skills.StatusRestored:
-		_, _ = fmt.Fprintf(out, "restored %s (%s)\n", sk.Name, sk.Reason)
-	case skills.StatusNeedsRestore:
-		_, _ = fmt.Fprintf(out, "would restore %s (%s)\n", sk.Name, sk.Reason)
-	case skills.StatusUpdated:
-		_, _ = fmt.Fprintf(out, "updated %s (%s)\n", sk.Name, sk.Reason)
-	case skills.StatusNeedsUpdate:
-		_, _ = fmt.Fprintf(out, "would update %s (%s)\n", sk.Name, sk.Reason)
-	case skills.StatusInstalled:
-		_, _ = fmt.Fprintf(out, "installed %s (%s)\n", sk.Name, sk.Reason)
-	case skills.StatusNewAvailable:
-		_, _ = fmt.Fprintf(out, "new skill available %s (%s)\n", sk.Name, sk.Reason)
-	case skills.StatusRemoved:
-		_, _ = fmt.Fprintf(out, "removed %s (%s)\n", sk.Name, sk.Reason)
-	case skills.StatusRemovedUpstream:
-		_, _ = fmt.Fprintf(out, "removed upstream %s (%s)\n", sk.Name, sk.Reason)
-	case skills.StatusOK:
+	if sk.Status == skills.StatusOK {
 		_, _ = fmt.Fprintf(out, "ok %s\n", sk.Name)
+		return
 	}
+	label, ok := syncStatusLabels[sk.Status]
+	if !ok {
+		return
+	}
+	_, _ = fmt.Fprintf(out, "%s %s (%s)\n", label, sk.Name, sk.Reason)
 }

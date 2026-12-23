@@ -47,24 +47,30 @@ type InstalledSkill struct {
 	Commit     string
 }
 
+// AddOptions configures Add behavior.
+type AddOptions struct {
+	MinAge            time.Duration
+	MinAgeForSource   func(source string) time.Duration
+	AllowNonGitHub    bool
+	AllowExtraFiles   bool
+	ApproveNonGitHub  func(req NonGitHubSourceRequest) (bool, error)
+	ApproveExtraFiles func(req ExtraFilesRequest) (bool, error)
+	Resolver          GitHubResolver
+	Now               func() time.Time
+}
+
 // Add fetches all skills from rawSource, installs them into paths.SkillsDir,
 // and updates paths.LockPath.
-func Add(ctx context.Context, rawSource string, paths Paths) ([]InstalledSkill, error) {
+func Add(ctx context.Context, rawSource string, paths Paths, opts AddOptions) ([]InstalledSkill, error) {
 	spec, err := source.Parse(rawSource)
 	if err != nil {
 		return nil, err
 	}
 
-	fetched, err := gitfetch.Fetch(ctx, gitfetch.FetchOptions{
-		URL:     spec.URL,
-		Ref:     spec.Ref,
-		Subpath: spec.Subpath,
-	})
+	now := clockOrDefault(opts.Now)
+	fetched, err := fetchForAdd(ctx, rawSource, spec, opts, now)
 	if err != nil {
-		return nil, fmt.Errorf("fetch skills from %q: %w", rawSource, err)
-	}
-	if len(fetched) == 0 {
-		return nil, fmt.Errorf("no skills found in %q", rawSource)
+		return nil, err
 	}
 
 	lock, err := lockfile.Read(paths.LockPath)
@@ -72,9 +78,15 @@ func Add(ctx context.Context, rawSource string, paths Paths) ([]InstalledSkill, 
 		return nil, err
 	}
 
-	now := time.Now().UTC()
 	installed := make([]InstalledSkill, 0, len(fetched))
 	for _, sk := range fetched {
+		approved, err := checkExtraFilesApproval(sk.Name, spec.Source, "install", ExtraFiles(sk.Files), opts.AllowExtraFiles, opts.ApproveExtraFiles)
+		if err != nil {
+			return nil, err
+		}
+		if !approved {
+			continue
+		}
 		installDir, err := installSkill(paths.SkillsDir, sk)
 		if err != nil {
 			return nil, fmt.Errorf("install skill %q: %w", sk.Name, err)
@@ -99,10 +111,82 @@ func Add(ctx context.Context, rawSource string, paths Paths) ([]InstalledSkill, 
 		})
 	}
 
+	if len(installed) == 0 {
+		return nil, nil
+	}
 	if err := lockfile.Write(paths.LockPath, lock); err != nil {
 		return nil, err
 	}
 	return installed, nil
+}
+
+func checkExtraFilesApproval(
+	skillName, sourceLabel, action string,
+	changes []ExtraFileChange,
+	allow bool,
+	approveFn func(req ExtraFilesRequest) (bool, error),
+) (bool, error) {
+	if len(changes) == 0 {
+		return true, nil
+	}
+	if allow {
+		return true, nil
+	}
+	if approveFn == nil {
+		return false, fmt.Errorf(
+			"skill %q contains non-SKILL.md changes (%s); pass --allow-extra-files to approve",
+			skillName,
+			formatExtraFileList(changes),
+		)
+	}
+	return approveFn(ExtraFilesRequest{
+		SkillName: skillName,
+		Source:    sourceLabel,
+		Action:    action,
+		Changes:   changes,
+	})
+}
+
+func fetchForAdd(ctx context.Context, rawSource string, spec source.Spec, opts AddOptions, now time.Time) ([]gitfetch.Skill, error) {
+	approved, err := approveNonGitHubSource(spec.Type, opts.AllowNonGitHub, opts.ApproveNonGitHub, NonGitHubSourceRequest{
+		Source: spec.Source,
+		URL:    spec.URL,
+		Action: "install",
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !approved {
+		return nil, fmt.Errorf("installation of non-GitHub source %q not approved", spec.Source)
+	}
+
+	minAge := effectiveMinAge(spec.Source, opts.MinAge, opts.MinAgeForSource)
+	res, err := resolveGitHubDelay(ctx, opts.Resolver, spec.Type, spec.Source, spec.Ref, minAge)
+	if err != nil {
+		return nil, err
+	}
+
+	fetched, err := gitfetch.Fetch(ctx, gitfetch.FetchOptions{
+		URL:     spec.URL,
+		Ref:     spec.Ref,
+		Commit:  res.Commit,
+		Subpath: spec.Subpath,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("fetch skills from %q: %w", rawSource, err)
+	}
+	if len(fetched) == 0 {
+		if res.Delayed {
+			return nil, fmt.Errorf(
+				"no skills found in %q at commit %s (%s); pass --min-age 0 to override",
+				rawSource,
+				shortCommit(res.Commit),
+				formatDelayedReason(res, minAge, now),
+			)
+		}
+		return nil, fmt.Errorf("no skills found in %q", rawSource)
+	}
+	return fetched, nil
 }
 
 func installSkill(skillsDir string, sk gitfetch.Skill) (string, error) {

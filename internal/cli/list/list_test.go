@@ -20,6 +20,7 @@ func TestListCommandRendersTabularOutput(t *testing.T) {
 	stateHome := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	workDir, bareDir := initUpdatableRepo(t, map[string]string{
 		"skills/alpha/SKILL.md": "---\nname: alpha\n---\n# alpha\n",
@@ -29,7 +30,7 @@ func TestListCommandRendersTabularOutput(t *testing.T) {
 	addCmd := cli.New("v0.1.0")
 	addCmd.SetOut(new(bytes.Buffer))
 	addCmd.SetErr(new(bytes.Buffer))
-	addCmd.SetArgs([]string{"add", "file://" + bareDir})
+	addCmd.SetArgs([]string{"add", "--allow-non-github", "file://" + bareDir})
 	require.NoError(t, addCmd.ExecuteContext(t.Context()))
 
 	// Corrupt beta so it shows as drifted.

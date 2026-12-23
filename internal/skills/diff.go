@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/nnutter/evne/internal/gitfetch"
 	"github.com/nnutter/evne/internal/lockfile"
@@ -16,7 +17,10 @@ import (
 
 // DiffOptions configures Diff behavior.
 type DiffOptions struct {
-	WithUpdate bool
+	WithUpdate      bool
+	MinAge          time.Duration
+	MinAgeForSource func(source string) time.Duration
+	Resolver        GitHubResolver
 }
 
 // Diff returns a unified diff between the expected contents of skill name and
@@ -37,7 +41,7 @@ func Diff(ctx context.Context, name string, paths Paths, opts DiffOptions) (stri
 		return "", fmt.Errorf("skill %q not found in lock file", name)
 	}
 
-	sk, unchanged, err := fetchDiffTarget(ctx, name, entry, paths.SkillsDir, opts.WithUpdate)
+	sk, unchanged, err := fetchDiffTarget(ctx, name, entry, paths.SkillsDir, opts)
 	if err != nil {
 		return "", err
 	}
@@ -58,11 +62,16 @@ func fetchDiffTarget(
 	name string,
 	entry lockfile.Entry,
 	skillsDir string,
-	withUpdate bool,
+	opts DiffOptions,
 ) (gitfetch.Skill, bool, error) {
 	commit := entry.Commit
-	if withUpdate {
-		commit = ""
+	if opts.WithUpdate {
+		minAge := effectiveMinAge(entry.Source, opts.MinAge, opts.MinAgeForSource)
+		res, err := resolveGitHubDelay(ctx, opts.Resolver, entry.SourceType, entry.Source, entry.Ref, minAge)
+		if err != nil {
+			return gitfetch.Skill{}, false, err
+		}
+		commit = res.Commit
 	} else {
 		reason, err := checkSkillOnDisk(skillsDir, name, entry)
 		if err != nil {
@@ -78,7 +87,7 @@ func fetchDiffTarget(
 		return gitfetch.Skill{}, false, err
 	}
 
-	if withUpdate {
+	if opts.WithUpdate {
 		matches, err := diskMatchesFolderHash(filepath.Join(skillsDir, name), sk.FolderHash)
 		if err != nil {
 			return gitfetch.Skill{}, false, err
