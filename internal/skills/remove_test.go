@@ -26,7 +26,7 @@ func TestRemoveDeletesDiskContentsAndLockEntry(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repoURL, paths)
+	_, err := skills.Add(t.Context(), repoURL, paths, skills.AddOptions{})
 	require.NoError(t, err)
 
 	removed, err := skills.Remove([]string{"alpha"}, paths)

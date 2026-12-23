@@ -47,9 +47,12 @@ type InstalledSkill struct {
 	Commit     string
 }
 
+// AddOptions configures Add behavior.
+type AddOptions struct{}
+
 // Add fetches all skills from rawSource, installs them into paths.SkillsDir,
 // and updates paths.LockPath.
-func Add(ctx context.Context, rawSource string, paths Paths) ([]InstalledSkill, error) {
+func Add(ctx context.Context, rawSource string, paths Paths, _ AddOptions) ([]InstalledSkill, error) {
 	spec, err := source.Parse(rawSource)
 	if err != nil {
 		return nil, err

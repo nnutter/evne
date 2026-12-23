@@ -25,7 +25,7 @@ func TestDiffShowsModifiedAddedAndDeletedFiles(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repoURL, paths)
+	_, err := skills.Add(t.Context(), repoURL, paths, skills.AddOptions{})
 	require.NoError(t, err)
 
 	// Unmodified skill should produce an empty diff.
@@ -67,7 +67,7 @@ func TestDiffWithUpdateComparesAgainstLatestSource(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repo.url, paths)
+	_, err := skills.Add(t.Context(), repo.url, paths, skills.AddOptions{})
 	require.NoError(t, err)
 
 	// Push an upstream update while local disk remains at v1.

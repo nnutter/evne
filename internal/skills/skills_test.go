@@ -30,7 +30,7 @@ func TestAddInstallsSkillsAndWritesLockFile(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	installed, err := skills.Add(t.Context(), repoURL, paths)
+	installed, err := skills.Add(t.Context(), repoURL, paths, skills.AddOptions{})
 	require.NoError(t, err)
 	require.Len(t, installed, 2)
 

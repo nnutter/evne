@@ -20,7 +20,7 @@ func NewCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			installed, err := skills.Add(cmd.Context(), args[0], paths)
+			installed, err := skills.Add(cmd.Context(), args[0], paths, skills.AddOptions{})
 			if err != nil {
 				return err
 			}

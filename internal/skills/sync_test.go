@@ -74,7 +74,7 @@ func TestSyncReconcilesMissingDriftedAndUntrackedSkills(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repoURL, paths)
+	_, err := skills.Add(t.Context(), repoURL, paths, skills.AddOptions{})
 	require.NoError(t, err)
 
 	// 1. Delete alpha completely (missing).
@@ -166,9 +166,9 @@ func TestSyncFiltersBySkillAndSource(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repoA, paths)
+	_, err := skills.Add(t.Context(), repoA, paths, skills.AddOptions{})
 	require.NoError(t, err)
-	_, err = skills.Add(t.Context(), repoB, paths)
+	_, err = skills.Add(t.Context(), repoB, paths, skills.AddOptions{})
 	require.NoError(t, err)
 
 	// Tamper with both skills and add an untracked directory.
@@ -216,7 +216,7 @@ func TestSyncUpdatePullsChangesAndPromptsForNewSkills(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repo.url, paths)
+	_, err := skills.Add(t.Context(), repo.url, paths, skills.AddOptions{})
 	require.NoError(t, err)
 
 	// Push an update to alpha and add two new skills: gamma and delta.
@@ -308,9 +308,9 @@ func TestSyncAddDiscoveredAutoInstallsMatchingSourceOnly(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repoA.url, paths)
+	_, err := skills.Add(t.Context(), repoA.url, paths, skills.AddOptions{})
 	require.NoError(t, err)
-	_, err = skills.Add(t.Context(), repoB.url, paths)
+	_, err = skills.Add(t.Context(), repoB.url, paths, skills.AddOptions{})
 	require.NoError(t, err)
 
 	repoA.commitAndPush(t, "Add new skill in A", map[string]string{
@@ -361,9 +361,9 @@ func TestSyncContinuesPastFailingSource(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), badRepo.url, paths)
+	_, err := skills.Add(t.Context(), badRepo.url, paths, skills.AddOptions{})
 	require.NoError(t, err)
-	_, err = skills.Add(t.Context(), goodRepo.url, paths)
+	_, err = skills.Add(t.Context(), goodRepo.url, paths, skills.AddOptions{})
 	require.NoError(t, err)
 
 	// Break badRepo so fetching from it fails, and push an update to goodRepo.
@@ -430,7 +430,7 @@ func TestSyncUpdatePromptsForRemovedSkills(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repo.url, paths)
+	_, err := skills.Add(t.Context(), repo.url, paths, skills.AddOptions{})
 	require.NoError(t, err)
 
 	// Remove beta and rename gamma upstream while updating alpha.
@@ -503,9 +503,9 @@ func TestSyncAddDiscoveredAutoRemovesDeletedSkillsForMatchingSourceOnly(t *testi
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repoA.url, paths)
+	_, err := skills.Add(t.Context(), repoA.url, paths, skills.AddOptions{})
 	require.NoError(t, err)
-	_, err = skills.Add(t.Context(), repoB.url, paths)
+	_, err = skills.Add(t.Context(), repoB.url, paths, skills.AddOptions{})
 	require.NoError(t, err)
 
 	// Rename alpha in repoA and remove beta in repoB.
@@ -568,11 +568,11 @@ func TestSyncUpdateSkipSources(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repoA.url, paths)
+	_, err := skills.Add(t.Context(), repoA.url, paths, skills.AddOptions{})
 	require.NoError(t, err)
-	_, err = skills.Add(t.Context(), repoB.url, paths)
+	_, err = skills.Add(t.Context(), repoB.url, paths, skills.AddOptions{})
 	require.NoError(t, err)
-	_, err = skills.Add(t.Context(), repoC.url, paths)
+	_, err = skills.Add(t.Context(), repoC.url, paths, skills.AddOptions{})
 	require.NoError(t, err)
 
 	// Break repoB so fetching it would fail, and push updates to repoA and repoC.
