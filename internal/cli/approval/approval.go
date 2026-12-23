@@ -8,7 +8,11 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"github.com/nnutter/evne/internal/skills"
 )
+
+const maxDisplayedFiles = 20
 
 // ErrNonInteractive indicates stdin is not a terminal so interactive approval
 // cannot be collected.
@@ -44,6 +48,56 @@ func ConfirmNonGitHub(in io.Reader, out io.Writer, sourceLabel, sourceURL, actio
 		action,
 	)
 	return Confirm(in, out, prompt)
+}
+
+// ConfirmExtraFiles prints a summary of non-SKILL.md file changes and prompts
+// the user to approve them.
+func ConfirmExtraFiles(in io.Reader, out io.Writer, req skills.ExtraFilesRequest) (bool, error) {
+	if isNonInteractiveFile(in) {
+		return false, ErrNonInteractive
+	}
+	if err := writeExtraFilesSummary(out, req); err != nil {
+		return false, err
+	}
+	return Confirm(in, out, "Approve these file changes?")
+}
+
+func writeExtraFilesSummary(out io.Writer, req skills.ExtraFilesRequest) error {
+	if _, err := fmt.Fprintf(out, "Skill %q (%s) wants to %s non-SKILL.md files:\n", req.SkillName, req.Source, req.Action); err != nil {
+		return fmt.Errorf("write extra files prompt: %w", err)
+	}
+	limit := min(len(req.Changes), maxDisplayedFiles)
+	for i := range limit {
+		if _, err := fmt.Fprintf(out, "  %s\n", formatExtraFileChange(req.Changes[i])); err != nil {
+			return fmt.Errorf("write extra files prompt: %w", err)
+		}
+	}
+	if len(req.Changes) > maxDisplayedFiles {
+		if _, err := fmt.Fprintf(out, "  ... and %d more file(s)\n", len(req.Changes)-maxDisplayedFiles); err != nil {
+			return fmt.Errorf("write extra files prompt: %w", err)
+		}
+	}
+	return nil
+}
+
+func formatExtraFileChange(ch skills.ExtraFileChange) string {
+	prefix := "~"
+	switch ch.Kind {
+	case skills.FileAdded:
+		prefix = "+"
+	case skills.FileRemoved:
+		prefix = "-"
+	}
+	var notes []string
+	if ch.IsSymlink {
+		notes = append(notes, fmt.Sprintf("symlink -> %s", ch.SymlinkTarget))
+	} else {
+		notes = append(notes, fmt.Sprintf("%d B", ch.Size))
+		if ch.Executable {
+			notes = append(notes, "exec")
+		}
+	}
+	return fmt.Sprintf("%s %s (%s)", prefix, ch.RelPath, strings.Join(notes, ", "))
 }
 
 func isNonInteractiveFile(r io.Reader) bool {

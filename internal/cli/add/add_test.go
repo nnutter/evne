@@ -107,6 +107,49 @@ func TestAddCommandNonGitHubRequiresApproval(t *testing.T) {
 	require.ErrorContains(t, err, "invalid --min-age")
 }
 
+func TestAddCommandExtraFilesRequiresApproval(t *testing.T) {
+	home := t.TempDir()
+	stateHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+
+	workDir := t.TempDir()
+	runGit(t, workDir, "init", "-q", "-b", "main")
+	runGit(t, workDir, "config", "user.name", "Test User")
+	runGit(t, workDir, "config", "user.email", "test@example.com")
+	skillFile := filepath.Join(workDir, "skills", "demo", "SKILL.md")
+	scriptFile := filepath.Join(workDir, "skills", "demo", "doctor.mjs")
+	require.NoError(t, os.MkdirAll(filepath.Dir(skillFile), 0o750))
+	require.NoError(t, os.WriteFile(skillFile, []byte("---\nname: demo\n---\n# Demo\n"), 0o600))
+	require.NoError(t, os.WriteFile(scriptFile, []byte("console.log('hi')\n"), 0o600))
+	runGit(t, workDir, "add", ".")
+	runGit(t, workDir, "commit", "-q", "-m", "Add demo skill with script")
+	bareDir := filepath.Join(t.TempDir(), "demo.git")
+	runGit(t, workDir, "clone", "-q", "--bare", workDir, bareDir)
+
+	// Declining prompt skips installing without writing to disk.
+	var declineOut, declineErr bytes.Buffer
+	declineCmd := cli.New("v0.1.0")
+	declineCmd.SetIn(strings.NewReader("n\n"))
+	declineCmd.SetOut(&declineOut)
+	declineCmd.SetErr(&declineErr)
+	declineCmd.SetArgs([]string{"add", "--allow-non-github", "file://" + bareDir})
+	require.NoError(t, declineCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, declineErr.String(), "doctor.mjs")
+	assert.NoDirExists(t, filepath.Join(home, ".agents", "skills", "demo"))
+
+	// Accepting prompt installs the skill.
+	var acceptOut bytes.Buffer
+	acceptCmd := cli.New("v0.1.0")
+	acceptCmd.SetIn(strings.NewReader("y\n"))
+	acceptCmd.SetOut(&acceptOut)
+	acceptCmd.SetErr(new(bytes.Buffer))
+	acceptCmd.SetArgs([]string{"add", "--allow-non-github", "file://" + bareDir})
+	require.NoError(t, acceptCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, acceptOut.String(), "Installed demo")
+	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "demo", "doctor.mjs"))
+}
+
 func runGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 

@@ -450,6 +450,39 @@ func TestSyncCommandPolicyFlagsAndNonGitHubApproval(t *testing.T) {
 	nowV2, err := os.ReadFile(filepath.Join(home, ".agents", "skills", "demo", "SKILL.md"))
 	require.NoError(t, err)
 	assert.Contains(t, string(nowV2), "# v2")
+
+	// --allow-extra-files requires --update.
+	extraFlagCmd := cli.New("v0.1.0")
+	extraFlagCmd.SetOut(new(bytes.Buffer))
+	extraFlagCmd.SetErr(new(bytes.Buffer))
+	extraFlagCmd.SetArgs([]string{"sync", "--allow-extra-files"})
+	err = extraFlagCmd.ExecuteContext(t.Context())
+	require.ErrorContains(t, err, "--update")
+
+	// Adding a non-SKILL.md file triggers interactive approval.
+	require.NoError(t, os.WriteFile(filepath.Join(workDir, "skills", "demo", "run.mjs"), []byte("1\n"), 0o600))
+	runGit(t, workDir, "add", "-A")
+	runGit(t, workDir, "commit", "-q", "-m", "Add script")
+	runGit(t, workDir, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+	var skipOut, skipErr bytes.Buffer
+	skipCmd := cli.New("v0.1.0")
+	skipCmd.SetIn(strings.NewReader("n\n"))
+	skipCmd.SetOut(&skipOut)
+	skipCmd.SetErr(&skipErr)
+	skipCmd.SetArgs([]string{"sync", "--update", "--allow-non-github", "--source", "file://" + bareDir})
+	require.NoError(t, skipCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, skipOut.String(), "skipped demo")
+	assert.Contains(t, skipErr.String(), "run.mjs")
+
+	var allowOut bytes.Buffer
+	allowExtraCmd := cli.New("v0.1.0")
+	allowExtraCmd.SetOut(&allowOut)
+	allowExtraCmd.SetErr(new(bytes.Buffer))
+	allowExtraCmd.SetArgs([]string{"sync", "--update", "--allow-non-github", "--allow-extra-files", "--source", "file://" + bareDir})
+	require.NoError(t, allowExtraCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, allowOut.String(), "updated demo")
+	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "demo", "run.mjs"))
 }
 
 func initRepoWithSkill(t *testing.T, name, content string) (string, string) {

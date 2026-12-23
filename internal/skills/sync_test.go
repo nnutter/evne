@@ -637,3 +637,137 @@ func TestSyncUpdateSkipSources(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(alphaBytes), "Alpha v1")
 }
+
+func TestSyncUpdateExtraFilesApprovalAndSkillMDOnlyBypass(t *testing.T) {
+	t.Parallel()
+
+	repo := newUpdatableRepo(t, map[string]string{
+		"skills/alpha/SKILL.md":  "---\nname: alpha\n---\n# Alpha v1\n",
+		"skills/alpha/helper.js": "export const v = 1;\n",
+	})
+	baseDir := t.TempDir()
+	paths := skills.Paths{
+		SkillsDir: filepath.Join(baseDir, ".agents", "skills"),
+		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
+	}
+	_, err := skills.Add(t.Context(), repo.url, paths, skills.AddOptions{
+		AllowNonGitHub:  true,
+		AllowExtraFiles: true,
+	})
+	require.NoError(t, err)
+
+	// 1. Plain sync restores a drifted multi-file skill without re-prompting.
+	require.NoError(t, os.WriteFile(filepath.Join(paths.SkillsDir, "alpha", "helper.js"), []byte("tampered\n"), 0o600))
+	restoreReport, err := skills.Sync(t.Context(), paths, skills.SyncOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, restoreReport.Errors)
+	assert.Equal(t, skills.StatusRestored, restoreReport.Skills[0].Status)
+
+	// 2. Updating only SKILL.md on a multi-file skill does NOT prompt.
+	repo.commitAndPush(t, "Update SKILL.md only", map[string]string{
+		"skills/alpha/SKILL.md": "---\nname: alpha\n---\n# Alpha v2\n",
+	}, nil)
+	prompted := false
+	mdOnlyReport, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
+		Update:         true,
+		AllowNonGitHub: true,
+		ApproveExtraFiles: func(_ skills.ExtraFilesRequest) (bool, error) {
+			prompted = true
+			return false, nil
+		},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, mdOnlyReport.Errors)
+	assert.False(t, prompted)
+	assert.Equal(t, skills.StatusUpdated, mdOnlyReport.Skills[0].Status)
+
+	// 3. Modifying helper.js requires approval on update.
+	repo.commitAndPush(t, "Modify helper.js", map[string]string{
+		"skills/alpha/helper.js": "export const v = 2;\n",
+	}, nil)
+
+	dryReport, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
+		DryRun:         true,
+		Update:         true,
+		AllowNonGitHub: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, skills.StatusNeedsUpdate, dryReport.Skills[0].Status)
+	assert.Contains(t, dryReport.Skills[0].Reason, "requires approval")
+
+	// Missing callback fails closed without modifying disk.
+	failReport, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
+		Update:         true,
+		AllowNonGitHub: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, failReport.Errors, 1)
+	require.ErrorContains(t, failReport.Errors[0].Err, "helper.js")
+
+	// Declining skips the update and keeps v1 helper.js.
+	declineReport, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
+		Update:         true,
+		AllowNonGitHub: true,
+		ApproveExtraFiles: func(req skills.ExtraFilesRequest) (bool, error) {
+			assert.Equal(t, "update", req.Action)
+			assert.Equal(t, "alpha", req.SkillName)
+			require.Len(t, req.Changes, 1)
+			assert.Equal(t, skills.FileModified, req.Changes[0].Kind)
+			return false, nil
+		},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, declineReport.Errors)
+	assert.Equal(t, skills.StatusSkipped, declineReport.Skills[0].Status)
+
+	helperBytes, err := os.ReadFile(filepath.Join(paths.SkillsDir, "alpha", "helper.js"))
+	require.NoError(t, err)
+	assert.Contains(t, string(helperBytes), "v = 1")
+
+	// AllowExtraFiles applies the update.
+	applyReport, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
+		Update:          true,
+		AllowNonGitHub:  true,
+		AllowExtraFiles: true,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, applyReport.Errors)
+	assert.Equal(t, skills.StatusUpdated, applyReport.Skills[0].Status)
+
+	helperBytes, err = os.ReadFile(filepath.Join(paths.SkillsDir, "alpha", "helper.js"))
+	require.NoError(t, err)
+	assert.Contains(t, string(helperBytes), "v = 2")
+
+	// 4. --add-discovered STILL requires approval for a new skill with extra files.
+	repo.commitAndPush(t, "Add beta with script", map[string]string{
+		"skills/beta/SKILL.md":  "---\nname: beta\n---\n# Beta\n",
+		"skills/beta/doctor.js": "evil()\n",
+	}, nil)
+	discFail, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
+		Update:         true,
+		AllowNonGitHub: true,
+		AddDiscovered:  []string{repo.url},
+	})
+	require.NoError(t, err)
+	require.Len(t, discFail.Errors, 1)
+	assert.Equal(t, "beta", discFail.Errors[0].Target)
+	require.ErrorContains(t, discFail.Errors[0].Err, "doctor.js")
+	assert.NoDirExists(t, filepath.Join(paths.SkillsDir, "beta"))
+
+	discDecline, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
+		Update:         true,
+		AllowNonGitHub: true,
+		AddDiscovered:  []string{repo.url},
+		ApproveExtraFiles: func(req skills.ExtraFilesRequest) (bool, error) {
+			assert.Equal(t, "beta", req.SkillName)
+			return false, nil
+		},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, discDecline.Errors)
+	assert.NoDirExists(t, filepath.Join(paths.SkillsDir, "beta"))
+
+	// 5. --allow-extra-files requires --update.
+	_, err = skills.Sync(t.Context(), paths, skills.SyncOptions{AllowExtraFiles: true})
+	require.ErrorContains(t, err, "--update")
+}

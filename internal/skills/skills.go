@@ -49,11 +49,13 @@ type InstalledSkill struct {
 
 // AddOptions configures Add behavior.
 type AddOptions struct {
-	MinAge           time.Duration
-	AllowNonGitHub   bool
-	ApproveNonGitHub func(req NonGitHubSourceRequest) (bool, error)
-	Resolver         GitHubResolver
-	Now              func() time.Time
+	MinAge            time.Duration
+	AllowNonGitHub    bool
+	AllowExtraFiles   bool
+	ApproveNonGitHub  func(req NonGitHubSourceRequest) (bool, error)
+	ApproveExtraFiles func(req ExtraFilesRequest) (bool, error)
+	Resolver          GitHubResolver
+	Now               func() time.Time
 }
 
 // Add fetches all skills from rawSource, installs them into paths.SkillsDir,
@@ -77,6 +79,13 @@ func Add(ctx context.Context, rawSource string, paths Paths, opts AddOptions) ([
 
 	installed := make([]InstalledSkill, 0, len(fetched))
 	for _, sk := range fetched {
+		approved, err := checkExtraFilesApproval(sk.Name, spec.Source, "install", ExtraFiles(sk.Files), opts.AllowExtraFiles, opts.ApproveExtraFiles)
+		if err != nil {
+			return nil, err
+		}
+		if !approved {
+			continue
+		}
 		installDir, err := installSkill(paths.SkillsDir, sk)
 		if err != nil {
 			return nil, fmt.Errorf("install skill %q: %w", sk.Name, err)
@@ -101,10 +110,40 @@ func Add(ctx context.Context, rawSource string, paths Paths, opts AddOptions) ([
 		})
 	}
 
+	if len(installed) == 0 {
+		return nil, nil
+	}
 	if err := lockfile.Write(paths.LockPath, lock); err != nil {
 		return nil, err
 	}
 	return installed, nil
+}
+
+func checkExtraFilesApproval(
+	skillName, sourceLabel, action string,
+	changes []ExtraFileChange,
+	allow bool,
+	approveFn func(req ExtraFilesRequest) (bool, error),
+) (bool, error) {
+	if len(changes) == 0 {
+		return true, nil
+	}
+	if allow {
+		return true, nil
+	}
+	if approveFn == nil {
+		return false, fmt.Errorf(
+			"skill %q contains non-SKILL.md changes (%s); pass --allow-extra-files to approve",
+			skillName,
+			formatExtraFileList(changes),
+		)
+	}
+	return approveFn(ExtraFilesRequest{
+		SkillName: skillName,
+		Source:    sourceLabel,
+		Action:    action,
+		Changes:   changes,
+	})
 }
 
 func fetchForAdd(ctx context.Context, rawSource string, spec source.Spec, opts AddOptions, now time.Time) ([]gitfetch.Skill, error) {

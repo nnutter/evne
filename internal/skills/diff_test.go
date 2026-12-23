@@ -25,7 +25,10 @@ func TestDiffShowsModifiedAddedAndDeletedFiles(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	_, err := skills.Add(t.Context(), repoURL, paths, skills.AddOptions{AllowNonGitHub: true})
+	_, err := skills.Add(t.Context(), repoURL, paths, skills.AddOptions{
+		AllowNonGitHub:  true,
+		AllowExtraFiles: true,
+	})
 	require.NoError(t, err)
 
 	// Unmodified skill should produce an empty diff.

@@ -3,7 +3,6 @@ package sync
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -35,6 +34,7 @@ func NewCommand() *cobra.Command {
 	cmd.Flags().StringSlice("source", nil, "Sync only installed skills from the named source (repeatable)")
 	cmd.Flags().String("min-age", "7d", "Minimum age for GitHub repositories and commits (requires --update)")
 	cmd.Flags().Bool("allow-non-github", false, "Allow updating from non-GitHub sources without interactive approval (requires --update)")
+	cmd.Flags().Bool("allow-extra-files", false, "Allow non-SKILL.md file changes without interactive approval (requires --update)")
 	_ = cmd.RegisterFlagCompletionFunc("add-discovered", skillselect.CompleteSourceFlag)
 	_ = cmd.RegisterFlagCompletionFunc("skill", skillselect.CompleteSkillFlag)
 	_ = cmd.RegisterFlagCompletionFunc("skip-source", skillselect.CompleteSourceFlag)
@@ -63,8 +63,9 @@ func runSync(cmd *cobra.Command, _ []string) error {
 }
 
 type syncPolicyFlags struct {
-	minAge         time.Duration
-	allowNonGitHub bool
+	minAge          time.Duration
+	allowNonGitHub  bool
+	allowExtraFiles bool
 }
 
 func parseSyncOptions(cmd *cobra.Command) (skills.SyncOptions, error) {
@@ -101,19 +102,23 @@ func parseSyncOptions(cmd *cobra.Command) (skills.SyncOptions, error) {
 		return skills.SyncOptions{}, err
 	}
 	return skills.SyncOptions{
-		DryRun:         dryRun,
-		Update:         update,
-		Discover:       discover,
-		AddDiscovered:  addDiscovered,
-		SkipSources:    skipSources,
-		MinAge:         policyFlags.minAge,
-		AllowNonGitHub: policyFlags.allowNonGitHub,
+		DryRun:          dryRun,
+		Update:          update,
+		Discover:        discover,
+		AddDiscovered:   addDiscovered,
+		SkipSources:     skipSources,
+		MinAge:          policyFlags.minAge,
+		AllowNonGitHub:  policyFlags.allowNonGitHub,
+		AllowExtraFiles: policyFlags.allowExtraFiles,
 		Filter: skills.FilterOptions{
 			Skills:  skillNames,
 			Sources: sources,
 		},
 		ApproveNonGitHub: func(req skills.NonGitHubSourceRequest) (bool, error) {
 			return approval.ConfirmNonGitHub(cmd.InOrStdin(), cmd.ErrOrStderr(), req.Source, req.URL, req.Action)
+		},
+		ApproveExtraFiles: func(req skills.ExtraFilesRequest) (bool, error) {
+			return approval.ConfirmExtraFiles(cmd.InOrStdin(), cmd.ErrOrStderr(), req)
 		},
 		SelectNewSkills:     newSkillSelector(cmd.Context(), "New skills in %s", cmd.InOrStdin(), cmd.ErrOrStderr()),
 		SelectRemovedSkills: newSkillSelector(cmd.Context(), "Remove skills deleted from %s", cmd.InOrStdin(), cmd.ErrOrStderr()),
@@ -122,13 +127,7 @@ func parseSyncOptions(cmd *cobra.Command) (skills.SyncOptions, error) {
 
 func parseSyncPolicyFlags(cmd *cobra.Command, update bool) (syncPolicyFlags, error) {
 	if !update {
-		if cmd.Flags().Changed("min-age") {
-			return syncPolicyFlags{}, errors.New("--min-age requires --update")
-		}
-		if cmd.Flags().Changed("allow-non-github") {
-			return syncPolicyFlags{}, errors.New("--allow-non-github requires --update")
-		}
-		return syncPolicyFlags{}, nil
+		return syncPolicyFlags{}, rejectUpdateOnlyPolicyFlags(cmd)
 	}
 	minAgeStr, err := cmd.Flags().GetString("min-age")
 	if err != nil {
@@ -142,10 +141,24 @@ func parseSyncPolicyFlags(cmd *cobra.Command, update bool) (syncPolicyFlags, err
 	if err != nil {
 		return syncPolicyFlags{}, err
 	}
+	allowExtraFiles, err := cmd.Flags().GetBool("allow-extra-files")
+	if err != nil {
+		return syncPolicyFlags{}, err
+	}
 	return syncPolicyFlags{
-		minAge:         minAge,
-		allowNonGitHub: allowNonGitHub,
+		minAge:          minAge,
+		allowNonGitHub:  allowNonGitHub,
+		allowExtraFiles: allowExtraFiles,
 	}, nil
+}
+
+func rejectUpdateOnlyPolicyFlags(cmd *cobra.Command) error {
+	for _, flag := range []string{"min-age", "allow-non-github", "allow-extra-files"} {
+		if cmd.Flags().Changed(flag) {
+			return fmt.Errorf("--%s requires --update", flag)
+		}
+	}
+	return nil
 }
 
 func newSkillSelector(

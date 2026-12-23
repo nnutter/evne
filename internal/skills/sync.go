@@ -59,7 +59,9 @@ type SyncOptions struct {
 	Filter              FilterOptions
 	MinAge              time.Duration
 	AllowNonGitHub      bool
+	AllowExtraFiles     bool
 	ApproveNonGitHub    func(req NonGitHubSourceRequest) (bool, error)
+	ApproveExtraFiles   func(req ExtraFilesRequest) (bool, error)
 	Resolver            GitHubResolver
 	Now                 func() time.Time
 	SelectNewSkills     func(source string, names []string) ([]string, error)
@@ -258,6 +260,9 @@ func validateSyncOptions(opts SyncOptions) error {
 	if opts.AllowNonGitHub {
 		return errors.New("--allow-non-github requires --update")
 	}
+	if opts.AllowExtraFiles {
+		return errors.New("--allow-extra-files requires --update")
+	}
 	return nil
 }
 
@@ -336,7 +341,7 @@ func updateBatch(
 		return false, nil
 	}
 
-	lockUpdated, removedTargets := applyBatchTargets(skillsDir, lock, batch.targets, fetched, res, opts.MinAge, opts.DryRun, now, results, syncErrors)
+	lockUpdated, removedTargets := applyBatchTargets(skillsDir, lock, batch.targets, fetched, res, opts, now, results, syncErrors)
 
 	if len(removedTargets) > 0 {
 		removedAny, err := handleRemovedSourceSkills(skillsDir, lock, batch, removedTargets, opts, policy.autoRemove, results)
@@ -349,7 +354,7 @@ func updateBatch(
 	}
 
 	if policy.discoverNew {
-		installedNew, err := handleNewSourceSkills(skillsDir, lock, batch, fetched, opts, policy.autoAdd, now, results)
+		installedNew, err := handleNewSourceSkills(skillsDir, lock, batch, fetched, opts, policy.autoAdd, now, results, syncErrors)
 		if err != nil {
 			return lockUpdated, err
 		}
@@ -470,8 +475,7 @@ func applyBatchTargets(
 	targets []restoreTarget,
 	fetched []gitfetch.Skill,
 	res githubmeta.Resolution,
-	minAge time.Duration,
-	dryRun bool,
+	opts SyncOptions,
 	now time.Time,
 	results map[string]SyncSkillResult,
 	syncErrors *[]SyncError,
@@ -484,7 +488,7 @@ func applyBatchTargets(
 			removedTargets = append(removedTargets, target)
 			continue
 		}
-		updated, err := applyUpdateTarget(skillsDir, lock, target, sk, res, minAge, dryRun, now, results)
+		updated, err := applyUpdateTarget(skillsDir, lock, target, sk, res, opts, now, results)
 		if err != nil {
 			*syncErrors = append(*syncErrors, SyncError{
 				Target: target.name,
@@ -505,8 +509,7 @@ func applyUpdateTarget(
 	target restoreTarget,
 	sk gitfetch.Skill,
 	res githubmeta.Resolution,
-	minAge time.Duration,
-	dryRun bool,
+	opts SyncOptions,
 	now time.Time,
 	results map[string]SyncSkillResult,
 ) (bool, error) {
@@ -516,20 +519,11 @@ func applyUpdateTarget(
 	}
 
 	if sk.FolderHash != target.entry.SkillFolderHash {
-		reason := formatUpdateReasonWithDelay(target.entry.Commit, sk.Commit, res)
-		if dryRun {
-			results[target.name] = SyncSkillResult{
-				Name:   target.name,
-				Status: StatusNeedsUpdate,
-				Reason: reason,
-			}
-			return false, nil
-		}
-		return installUpdatedSkill(skillsDir, lock, target, sk, StatusUpdated, reason, now, results)
+		return applyHashChangedUpdate(skillsDir, lock, target, sk, res, opts, now, results)
 	}
 
 	if diskReason != "" {
-		if dryRun {
+		if opts.DryRun {
 			results[target.name] = SyncSkillResult{
 				Name:   target.name,
 				Status: StatusNeedsRestore,
@@ -544,12 +538,64 @@ func applyUpdateTarget(
 		results[target.name] = SyncSkillResult{
 			Name:   target.name,
 			Status: StatusDelayed,
-			Reason: formatDelayedReason(res, minAge, now),
+			Reason: formatDelayedReason(res, opts.MinAge, now),
 		}
 		return false, nil
 	}
 	results[target.name] = SyncSkillResult{Name: target.name, Status: StatusOK}
 	return false, nil
+}
+
+func applyHashChangedUpdate(
+	skillsDir string,
+	lock *lockfile.File,
+	target restoreTarget,
+	sk gitfetch.Skill,
+	res githubmeta.Resolution,
+	opts SyncOptions,
+	now time.Time,
+	results map[string]SyncSkillResult,
+) (bool, error) {
+	existing, err := readDiskSkillFiles(filepath.Join(skillsDir, target.name))
+	if err != nil {
+		return false, err
+	}
+	changes := DiffExtraFiles(existing, sk.Files)
+	reason := formatUpdateReasonWithDelay(target.entry.Commit, sk.Commit, res)
+
+	if opts.DryRun {
+		if needsExtraFileApproval(changes, opts.AllowExtraFiles) {
+			reason = fmt.Sprintf("%s; requires approval: %d non-SKILL.md change(s)", reason, len(changes))
+		}
+		results[target.name] = SyncSkillResult{
+			Name:   target.name,
+			Status: StatusNeedsUpdate,
+			Reason: reason,
+		}
+		return false, nil
+	}
+
+	sourceLabel := cmp.Or(target.entry.Source, target.entry.SourceURL)
+	approved, err := checkExtraFilesApproval(target.name, sourceLabel, "update", changes, opts.AllowExtraFiles, opts.ApproveExtraFiles)
+	if err != nil {
+		return false, err
+	}
+	if !approved {
+		results[target.name] = SyncSkillResult{
+			Name:   target.name,
+			Status: StatusSkipped,
+			Reason: "extra file changes not approved",
+		}
+		return false, nil
+	}
+	return installUpdatedSkill(skillsDir, lock, target, sk, StatusUpdated, reason, now, results)
+}
+
+func needsExtraFileApproval(changes []ExtraFileChange, allow bool) bool {
+	if allow {
+		return false
+	}
+	return len(changes) > 0
 }
 
 func formatUpdateReasonWithDelay(oldCommit, newCommit string, res githubmeta.Resolution) string {
@@ -675,6 +721,7 @@ func handleNewSourceSkills(
 	autoAdd bool,
 	now time.Time,
 	results map[string]SyncSkillResult,
+	syncErrors *[]SyncError,
 ) (bool, error) {
 	candidates := newSkillsForSource(lock.Skills, batch.key.url, fetched)
 	if len(candidates) == 0 {
@@ -685,13 +732,7 @@ func handleNewSourceSkills(
 	sourceLabel := cmp.Or(template.Source, template.SourceURL)
 
 	if opts.DryRun {
-		for _, sk := range candidates {
-			results[sk.Name] = SyncSkillResult{
-				Name:   sk.Name,
-				Status: StatusNewAvailable,
-				Reason: sourceLabel,
-			}
-		}
+		recordDryRunNewSkills(sourceLabel, candidates, opts.AllowExtraFiles, results)
 		return false, nil
 	}
 
@@ -702,6 +743,15 @@ func handleNewSourceSkills(
 
 	lockUpdated := false
 	for _, sk := range chosen {
+		approved, approveErr := checkExtraFilesApproval(sk.Name, sourceLabel, "install", ExtraFiles(sk.Files), opts.AllowExtraFiles, opts.ApproveExtraFiles)
+		if approveErr != nil {
+			*syncErrors = append(*syncErrors, SyncError{Target: sk.Name, Err: approveErr})
+			continue
+		}
+		if !approved {
+			results[sk.Name] = SyncSkillResult{Name: sk.Name, Status: StatusSkipped, Reason: "extra files not approved"}
+			continue
+		}
 		if _, err := installSkill(skillsDir, sk); err != nil {
 			return lockUpdated, fmt.Errorf("install new skill %q: %w", sk.Name, err)
 		}
@@ -722,6 +772,21 @@ func handleNewSourceSkills(
 		lockUpdated = true
 	}
 	return lockUpdated, nil
+}
+
+func recordDryRunNewSkills(sourceLabel string, candidates []gitfetch.Skill, allowExtraFiles bool, results map[string]SyncSkillResult) {
+	for _, sk := range candidates {
+		reason := sourceLabel
+		changes := ExtraFiles(sk.Files)
+		if needsExtraFileApproval(changes, allowExtraFiles) {
+			reason = fmt.Sprintf("%s; requires approval: %d extra file(s)", sourceLabel, len(changes))
+		}
+		results[sk.Name] = SyncSkillResult{
+			Name:   sk.Name,
+			Status: StatusNewAvailable,
+			Reason: reason,
+		}
+	}
 }
 
 func newSkillsForSource(locked map[string]lockfile.Entry, sourceURL string, fetched []gitfetch.Skill) []gitfetch.Skill {

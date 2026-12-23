@@ -30,7 +30,10 @@ func TestAddInstallsSkillsAndWritesLockFile(t *testing.T) {
 		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
 	}
 
-	installed, err := skills.Add(t.Context(), repoURL, paths, skills.AddOptions{AllowNonGitHub: true})
+	installed, err := skills.Add(t.Context(), repoURL, paths, skills.AddOptions{
+		AllowNonGitHub:  true,
+		AllowExtraFiles: true,
+	})
 	require.NoError(t, err)
 	require.Len(t, installed, 2)
 
@@ -52,6 +55,54 @@ func TestAddInstallsSkillsAndWritesLockFile(t *testing.T) {
 		assert.NotEmpty(t, entry.Commit)
 		assert.Equal(t, repoURL, entry.SourceURL)
 	}
+}
+
+func TestAddExtraFilesRequiresApproval(t *testing.T) {
+	t.Parallel()
+
+	repoURL := createBareRepo(t, map[string]string{
+		"skills/clean/SKILL.md":  "---\nname: clean\n---\n# Clean\n",
+		"skills/script/SKILL.md": "---\nname: script\n---\n# Script\n",
+		"skills/script/run.mjs":  "console.log('hi')\n",
+	})
+	paths := skills.Paths{
+		SkillsDir: filepath.Join(t.TempDir(), ".agents", "skills"),
+		LockPath:  filepath.Join(t.TempDir(), "state", "skills", ".skill-lock.json"),
+	}
+
+	// Fails closed when no callback and AllowExtraFiles is false.
+	_, err := skills.Add(t.Context(), repoURL, paths, skills.AddOptions{AllowNonGitHub: true})
+	require.ErrorContains(t, err, "run.mjs")
+	require.ErrorContains(t, err, "--allow-extra-files")
+	assert.NoDirExists(t, filepath.Join(paths.SkillsDir, "script"))
+
+	// Declining script still installs clean without prompting for clean.
+	var prompted []string
+	installed, err := skills.Add(t.Context(), repoURL, paths, skills.AddOptions{
+		AllowNonGitHub: true,
+		ApproveExtraFiles: func(req skills.ExtraFilesRequest) (bool, error) {
+			prompted = append(prompted, req.SkillName)
+			assert.Equal(t, "install", req.Action)
+			return false, nil
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"script"}, prompted)
+	require.Len(t, installed, 1)
+	assert.Equal(t, "clean", installed[0].Name)
+	assert.FileExists(t, filepath.Join(paths.SkillsDir, "clean", "SKILL.md"))
+	assert.NoDirExists(t, filepath.Join(paths.SkillsDir, "script"))
+
+	// Approving installs both.
+	installed, err = skills.Add(t.Context(), repoURL, paths, skills.AddOptions{
+		AllowNonGitHub: true,
+		ApproveExtraFiles: func(_ skills.ExtraFilesRequest) (bool, error) {
+			return true, nil
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, installed, 2)
+	assert.FileExists(t, filepath.Join(paths.SkillsDir, "script", "run.mjs"))
 }
 
 func createBareRepo(t *testing.T, files map[string]string) string {
