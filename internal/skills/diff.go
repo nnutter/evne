@@ -17,9 +17,10 @@ import (
 
 // DiffOptions configures Diff behavior.
 type DiffOptions struct {
-	WithUpdate bool
-	MinAge     time.Duration
-	Resolver   GitHubResolver
+	WithUpdate      bool
+	MinAge          time.Duration
+	MinAgeForSource func(source string) time.Duration
+	Resolver        GitHubResolver
 }
 
 // Diff returns a unified diff between the expected contents of skill name and
@@ -65,7 +66,8 @@ func fetchDiffTarget(
 ) (gitfetch.Skill, bool, error) {
 	commit := entry.Commit
 	if opts.WithUpdate {
-		res, err := resolveGitHubDelay(ctx, opts.Resolver, entry.SourceType, entry.Source, entry.Ref, opts.MinAge)
+		minAge := effectiveMinAge(entry.Source, opts.MinAge, opts.MinAgeForSource)
+		res, err := resolveGitHubDelay(ctx, opts.Resolver, entry.SourceType, entry.Source, entry.Ref, minAge)
 		if err != nil {
 			return gitfetch.Skill{}, false, err
 		}

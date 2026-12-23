@@ -26,6 +26,13 @@ type NonGitHubSourceRequest struct {
 	Action string
 }
 
+func effectiveMinAge(sourceName string, fixed time.Duration, fn func(string) time.Duration) time.Duration {
+	if fn != nil {
+		return fn(sourceName)
+	}
+	return fixed
+}
+
 func resolveGitHubDelay(
 	ctx context.Context,
 	resolver GitHubResolver,

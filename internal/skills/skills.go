@@ -50,6 +50,7 @@ type InstalledSkill struct {
 // AddOptions configures Add behavior.
 type AddOptions struct {
 	MinAge            time.Duration
+	MinAgeForSource   func(source string) time.Duration
 	AllowNonGitHub    bool
 	AllowExtraFiles   bool
 	ApproveNonGitHub  func(req NonGitHubSourceRequest) (bool, error)
@@ -159,7 +160,8 @@ func fetchForAdd(ctx context.Context, rawSource string, spec source.Spec, opts A
 		return nil, fmt.Errorf("installation of non-GitHub source %q not approved", spec.Source)
 	}
 
-	res, err := resolveGitHubDelay(ctx, opts.Resolver, spec.Type, spec.Source, spec.Ref, opts.MinAge)
+	minAge := effectiveMinAge(spec.Source, opts.MinAge, opts.MinAgeForSource)
+	res, err := resolveGitHubDelay(ctx, opts.Resolver, spec.Type, spec.Source, spec.Ref, minAge)
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +181,7 @@ func fetchForAdd(ctx context.Context, rawSource string, spec source.Spec, opts A
 				"no skills found in %q at commit %s (%s); pass --min-age 0 to override",
 				rawSource,
 				shortCommit(res.Commit),
-				formatDelayedReason(res, opts.MinAge, now),
+				formatDelayedReason(res, minAge, now),
 			)
 		}
 		return nil, fmt.Errorf("no skills found in %q", rawSource)

@@ -319,6 +319,99 @@ func TestDiffWithUpdateAppliesGitHubDelay(t *testing.T) {
 	assert.Equal(t, 1, resolver.calls)
 }
 
+func TestPerSourceMinAgeAcrossAddSyncAndDiff(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	ownRepo := newUpdatableRepo(t, map[string]string{
+		"skills/own/SKILL.md": "---\nname: own\n---\n# Own v1\n",
+	})
+	thirdPartyRepo := newUpdatableRepo(t, map[string]string{
+		"skills/third/SKILL.md": "---\nname: third\n---\n# Third v1\n",
+	})
+	baseDir := t.TempDir()
+	paths := skills.Paths{
+		SkillsDir: filepath.Join(baseDir, ".agents", "skills"),
+		LockPath:  filepath.Join(baseDir, "state", "skills", ".skill-lock.json"),
+	}
+	_, err := skills.Add(t.Context(), ownRepo.url, paths, skills.AddOptions{
+		AllowNonGitHub: true,
+		MinAgeForSource: func(_ string) time.Duration {
+			return 0
+		},
+	})
+	require.NoError(t, err)
+	_, err = skills.Add(t.Context(), thirdPartyRepo.url, paths, skills.AddOptions{AllowNonGitHub: true})
+	require.NoError(t, err)
+
+	lock, err := lockfile.Read(paths.LockPath)
+	require.NoError(t, err)
+	ownEntry := lock.Skills["own"]
+	ownEntry.SourceType = "github"
+	ownEntry.Source = "nnutter/skills"
+	lock.Skills["own"] = ownEntry
+
+	thirdEntry := lock.Skills["third"]
+	thirdV1Commit := thirdEntry.Commit
+	thirdEntry.SourceType = "github"
+	thirdEntry.Source = "thirdparty/skills"
+	lock.Skills["third"] = thirdEntry
+	require.NoError(t, lockfile.Write(paths.LockPath, lock))
+
+	ownRepo.commitAndPush(t, "Own v2", map[string]string{
+		"skills/own/SKILL.md": "---\nname: own\n---\n# Own v2\n",
+	}, nil)
+	thirdPartyRepo.commitAndPush(t, "Third v2", map[string]string{
+		"skills/third/SKILL.md": "---\nname: third\n---\n# Third v2\n",
+	}, nil)
+
+	resolver := &stubResolver{
+		res: githubmeta.Resolution{
+			Commit:         thirdV1Commit,
+			LatestCommit:   "fedcba9876543210fedcba9876543210fedcba98",
+			LatestPushedAt: now.Add(-1 * 24 * time.Hour),
+			Delayed:        true,
+		},
+	}
+	minAgeFn := func(src string) time.Duration {
+		if src == "nnutter/skills" {
+			return 0
+		}
+		return 3 * 24 * time.Hour
+	}
+
+	// Sync updates own immediately without calling resolver, while holding back third for 3d.
+	report, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
+		Update:          true,
+		MinAgeForSource: minAgeFn,
+		Resolver:        resolver,
+		Now:             func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	assert.Empty(t, report.Errors)
+	assert.Equal(t, 1, resolver.calls)
+	assert.Equal(t, "thirdparty", resolver.lastOwner)
+	assert.Equal(t, 3*24*time.Hour, resolver.lastAge)
+	assert.Equal(t, []skills.SyncSkillResult{
+		{Name: "own", Status: skills.StatusUpdated, Reason: report.Skills[0].Reason},
+		{Name: "third", Status: skills.StatusDelayed, Reason: "newer commit fedcba9 pushed 1d ago; waiting for 3d"},
+	}, report.Skills)
+
+	// Diff with update honors MinAgeForSource.
+	diffText, err := skills.Diff(t.Context(), "third", paths, skills.DiffOptions{
+		WithUpdate:      true,
+		MinAgeForSource: minAgeFn,
+		Resolver:        resolver,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, diffText)
+	assert.Equal(t, 2, resolver.calls)
+
+	// Sync rejects MinAgeForSource without Update.
+	_, err = skills.Sync(t.Context(), paths, skills.SyncOptions{MinAgeForSource: minAgeFn})
+	require.ErrorContains(t, err, "--update")
+}
+
 func gitRevParse(t *testing.T, dir, ref string) string {
 	t.Helper()
 
