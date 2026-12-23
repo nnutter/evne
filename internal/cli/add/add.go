@@ -3,10 +3,12 @@ package add
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/nnutter/evne/internal/cli/approval"
+	"github.com/nnutter/evne/internal/config"
 	"github.com/nnutter/evne/internal/githubmeta"
 	"github.com/nnutter/evne/internal/skills"
 )
@@ -26,13 +28,9 @@ func NewCommand() *cobra.Command {
 }
 
 func runAdd(cmd *cobra.Command, args []string) error {
-	minAgeStr, err := cmd.Flags().GetString("min-age")
+	minAge, minAgeForSource, err := resolveAddMinAge(cmd)
 	if err != nil {
 		return err
-	}
-	minAge, err := githubmeta.ParseDuration(minAgeStr)
-	if err != nil {
-		return fmt.Errorf("invalid --min-age: %w", err)
 	}
 	allowNonGitHub, err := cmd.Flags().GetBool("allow-non-github")
 	if err != nil {
@@ -48,6 +46,7 @@ func runAdd(cmd *cobra.Command, args []string) error {
 	}
 	installed, err := skills.Add(cmd.Context(), args[0], paths, skills.AddOptions{
 		MinAge:          minAge,
+		MinAgeForSource: minAgeForSource,
 		AllowNonGitHub:  allowNonGitHub,
 		AllowExtraFiles: allowExtraFiles,
 		ApproveNonGitHub: func(req skills.NonGitHubSourceRequest) (bool, error) {
@@ -64,4 +63,23 @@ func runAdd(cmd *cobra.Command, args []string) error {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Installed %s (%s)\n", sk.Name, sk.InstallDir)
 	}
 	return nil
+}
+
+func resolveAddMinAge(cmd *cobra.Command) (time.Duration, func(string) time.Duration, error) {
+	if cmd.Flags().Changed("min-age") {
+		minAgeStr, err := cmd.Flags().GetString("min-age")
+		if err != nil {
+			return 0, nil, err
+		}
+		minAge, err := githubmeta.ParseDuration(minAgeStr)
+		if err != nil {
+			return 0, nil, fmt.Errorf("invalid --min-age: %w", err)
+		}
+		return minAge, nil, nil
+	}
+	cfg, err := config.LoadDefault()
+	if err != nil {
+		return 0, nil, err
+	}
+	return 0, cfg.MinAgeForSource, nil
 }

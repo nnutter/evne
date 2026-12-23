@@ -20,6 +20,7 @@ func TestListCommandRendersTabularOutput(t *testing.T) {
 	stateHome := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	workDir, bareDir := initUpdatableRepo(t, map[string]string{
 		"skills/alpha/SKILL.md": "---\nname: alpha\n---\n# alpha\n",

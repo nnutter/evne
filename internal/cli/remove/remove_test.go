@@ -20,6 +20,7 @@ func TestRemoveAndRmAlias(t *testing.T) {
 	stateHome := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	workDir := t.TempDir()
 	runGit(t, workDir, "init", "-q", "-b", "main")

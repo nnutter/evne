@@ -101,6 +101,7 @@ func setupPruneEnv(t *testing.T, lockedNames, untrackedNames []string) string {
 	stateHome := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	skillsDir := filepath.Join(home, ".agents", "skills")
 	lockPath := filepath.Join(stateHome, "skills", ".skill-lock.json")

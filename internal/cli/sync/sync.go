@@ -13,6 +13,7 @@ import (
 
 	"github.com/nnutter/evne/internal/cli/approval"
 	"github.com/nnutter/evne/internal/cli/skillselect"
+	"github.com/nnutter/evne/internal/config"
 	"github.com/nnutter/evne/internal/githubmeta"
 	"github.com/nnutter/evne/internal/skills"
 )
@@ -64,6 +65,7 @@ func runSync(cmd *cobra.Command, _ []string) error {
 
 type syncPolicyFlags struct {
 	minAge          time.Duration
+	minAgeForSource func(source string) time.Duration
 	allowNonGitHub  bool
 	allowExtraFiles bool
 }
@@ -108,6 +110,7 @@ func parseSyncOptions(cmd *cobra.Command) (skills.SyncOptions, error) {
 		AddDiscovered:   addDiscovered,
 		SkipSources:     skipSources,
 		MinAge:          policyFlags.minAge,
+		MinAgeForSource: policyFlags.minAgeForSource,
 		AllowNonGitHub:  policyFlags.allowNonGitHub,
 		AllowExtraFiles: policyFlags.allowExtraFiles,
 		Filter: skills.FilterOptions{
@@ -129,13 +132,9 @@ func parseSyncPolicyFlags(cmd *cobra.Command, update bool) (syncPolicyFlags, err
 	if !update {
 		return syncPolicyFlags{}, rejectUpdateOnlyPolicyFlags(cmd)
 	}
-	minAgeStr, err := cmd.Flags().GetString("min-age")
+	minAge, minAgeForSource, err := resolveSyncMinAge(cmd)
 	if err != nil {
 		return syncPolicyFlags{}, err
-	}
-	minAge, err := githubmeta.ParseDuration(minAgeStr)
-	if err != nil {
-		return syncPolicyFlags{}, fmt.Errorf("invalid --min-age: %w", err)
 	}
 	allowNonGitHub, err := cmd.Flags().GetBool("allow-non-github")
 	if err != nil {
@@ -147,9 +146,29 @@ func parseSyncPolicyFlags(cmd *cobra.Command, update bool) (syncPolicyFlags, err
 	}
 	return syncPolicyFlags{
 		minAge:          minAge,
+		minAgeForSource: minAgeForSource,
 		allowNonGitHub:  allowNonGitHub,
 		allowExtraFiles: allowExtraFiles,
 	}, nil
+}
+
+func resolveSyncMinAge(cmd *cobra.Command) (time.Duration, func(string) time.Duration, error) {
+	if cmd.Flags().Changed("min-age") {
+		minAgeStr, err := cmd.Flags().GetString("min-age")
+		if err != nil {
+			return 0, nil, err
+		}
+		minAge, err := githubmeta.ParseDuration(minAgeStr)
+		if err != nil {
+			return 0, nil, fmt.Errorf("invalid --min-age: %w", err)
+		}
+		return minAge, nil, nil
+	}
+	cfg, err := config.LoadDefault()
+	if err != nil {
+		return 0, nil, err
+	}
+	return 0, cfg.MinAgeForSource, nil
 }
 
 func rejectUpdateOnlyPolicyFlags(cmd *cobra.Command) error {

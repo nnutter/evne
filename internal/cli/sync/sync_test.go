@@ -36,6 +36,7 @@ func TestSyncCommandRestoresDriftedSkillAndWarnsOnUntracked(t *testing.T) {
 	stateHome := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	workDir, bareDir := initRepoWithSkill(t, "demo", "---\nname: demo\n---\n# Original\n")
 	_ = workDir
@@ -95,6 +96,7 @@ func TestSyncCommandUpdateAndPromptForNewSkill(t *testing.T) {
 	stateHome := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	workDir, bareDir := initRepoWithSkill(t, "demo", "---\nname: demo\n---\n# v1\n")
 
@@ -154,6 +156,7 @@ func TestSyncCommandHandlesRenamedUpstreamSkill(t *testing.T) {
 	stateHome := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	workDir, bareDir := initRepoWithSkill(t, "old-skill", "---\nname: old-skill\n---\n# v1\n")
 
@@ -209,6 +212,7 @@ func TestSyncCommandContinuesPastFailingSource(t *testing.T) {
 	stateHome := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	_, badBareDir := initRepoWithSkill(t, "broken", "---\nname: broken\n---\n# v1\n")
 	goodWorkDir, goodBareDir := initRepoWithSkill(t, "healthy", "---\nname: healthy\n---\n# v1\n")
@@ -250,6 +254,7 @@ func TestSyncCommandSimplifiesAuthErrors(t *testing.T) {
 	stateHome := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
@@ -308,6 +313,7 @@ func TestSyncCommandSkipSourceAndCompletion(t *testing.T) {
 	stateHome := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	_, badBareDir := initRepoWithSkill(t, "broken", "---\nname: broken\n---\n# v1\n")
 	skippedWorkDir, skippedBareDir := initRepoWithSkill(t, "skipped", "---\nname: skipped\n---\n# v1\n")
@@ -388,6 +394,7 @@ func TestSyncCommandPolicyFlagsAndNonGitHubApproval(t *testing.T) {
 	stateHome := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	workDir, bareDir := initRepoWithSkill(t, "demo", "---\nname: demo\n---\n# v1\n")
 
@@ -483,6 +490,68 @@ func TestSyncCommandPolicyFlagsAndNonGitHubApproval(t *testing.T) {
 	require.NoError(t, allowExtraCmd.ExecuteContext(t.Context()))
 	assert.Contains(t, allowOut.String(), "updated demo")
 	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "demo", "run.mjs"))
+}
+
+func TestSyncCommandUsesConfigOverridesAndFailsClosed(t *testing.T) {
+	home := t.TempDir()
+	stateHome := t.TempDir()
+	configHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", configHome)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(srv.Close)
+
+	lockPath, err := lockfile.DefaultPath()
+	require.NoError(t, err)
+	require.NoError(t, lockfile.Write(lockPath, lockfile.File{
+		Version: lockfile.CurrentVersion,
+		Skills: map[string]lockfile.Entry{
+			"owned": {
+				Source:     "org/owned",
+				SourceType: "github",
+				SourceURL:  srv.URL + "/owned.git",
+			},
+		},
+	}))
+
+	// Configure org/* with minimum_release_age = "0" so sync skips api.github.com.
+	cfgPath := filepath.Join(configHome, "evne", "config.toml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o750))
+	require.NoError(t, os.WriteFile(
+		cfgPath,
+		[]byte("[sources]\n\"github.com/org/*\" = { minimum_release_age = \"0\" }\n"),
+		0o600,
+	))
+
+	var stderr bytes.Buffer
+	syncCmd := cli.New("v0.1.0")
+	syncCmd.SetOut(new(bytes.Buffer))
+	syncCmd.SetErr(&stderr)
+	syncCmd.SetArgs([]string{"sync", "--update", "--dry-run"})
+	err = syncCmd.ExecuteContext(t.Context())
+	require.ErrorContains(t, err, "1 error")
+	assert.Contains(t, stderr.String(), "401 Unauthorized")
+
+	// Invalid config.toml fails closed on --update, while plain sync still restores.
+	require.NoError(t, os.WriteFile(cfgPath, []byte("[invalid\n"), 0o600))
+	badUpdateCmd := cli.New("v0.1.0")
+	badUpdateCmd.SetOut(new(bytes.Buffer))
+	badUpdateCmd.SetErr(new(bytes.Buffer))
+	badUpdateCmd.SetArgs([]string{"sync", "--update", "--dry-run"})
+	err = badUpdateCmd.ExecuteContext(t.Context())
+	require.ErrorContains(t, err, "parse config")
+
+	var restoreOut bytes.Buffer
+	restoreCmd := cli.New("v0.1.0")
+	restoreCmd.SetOut(&restoreOut)
+	restoreCmd.SetErr(new(bytes.Buffer))
+	restoreCmd.SetArgs([]string{"sync", "--dry-run"})
+	require.NoError(t, restoreCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, restoreOut.String(), "would restore owned")
 }
 
 func initRepoWithSkill(t *testing.T, name, content string) (string, string) {

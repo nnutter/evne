@@ -33,6 +33,7 @@ func TestAddCommandInstallsFromRepository(t *testing.T) {
 	stateHome := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	workDir := t.TempDir()
 	runGit(t, workDir, "init", "-q", "-b", "main")
@@ -63,6 +64,7 @@ func TestAddCommandNonGitHubRequiresApproval(t *testing.T) {
 	stateHome := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	workDir := t.TempDir()
 	runGit(t, workDir, "init", "-q", "-b", "main")
@@ -112,6 +114,7 @@ func TestAddCommandExtraFilesRequiresApproval(t *testing.T) {
 	stateHome := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	workDir := t.TempDir()
 	runGit(t, workDir, "init", "-q", "-b", "main")
@@ -148,6 +151,48 @@ func TestAddCommandExtraFilesRequiresApproval(t *testing.T) {
 	require.NoError(t, acceptCmd.ExecuteContext(t.Context()))
 	assert.Contains(t, acceptOut.String(), "Installed demo")
 	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "demo", "doctor.mjs"))
+}
+
+func TestAddCommandConfigFileAndCLIOverride(t *testing.T) {
+	home := t.TempDir()
+	stateHome := t.TempDir()
+	configHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", configHome)
+
+	cfgPath := filepath.Join(configHome, "evne", "config.toml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o750))
+	require.NoError(t, os.WriteFile(cfgPath, []byte("[unknown]\nfoo = 1\n"), 0o600))
+
+	workDir := t.TempDir()
+	runGit(t, workDir, "init", "-q", "-b", "main")
+	runGit(t, workDir, "config", "user.name", "Test User")
+	runGit(t, workDir, "config", "user.email", "test@example.com")
+	skillFile := filepath.Join(workDir, "skills", "demo", "SKILL.md")
+	require.NoError(t, os.MkdirAll(filepath.Dir(skillFile), 0o750))
+	require.NoError(t, os.WriteFile(skillFile, []byte("---\nname: demo\n---\n# Demo\n"), 0o600))
+	runGit(t, workDir, "add", ".")
+	runGit(t, workDir, "commit", "-q", "-m", "Add demo")
+	bareDir := filepath.Join(t.TempDir(), "demo.git")
+	runGit(t, workDir, "clone", "-q", "--bare", workDir, bareDir)
+
+	// Invalid config.toml fails closed when --min-age is not passed.
+	failCmd := cli.New("v0.1.0")
+	failCmd.SetOut(new(bytes.Buffer))
+	failCmd.SetErr(new(bytes.Buffer))
+	failCmd.SetArgs([]string{"add", "--allow-non-github", "file://" + bareDir})
+	err := failCmd.ExecuteContext(t.Context())
+	require.ErrorContains(t, err, "parse config")
+
+	// Explicit --min-age bypasses config.toml.
+	var okOut bytes.Buffer
+	okCmd := cli.New("v0.1.0")
+	okCmd.SetOut(&okOut)
+	okCmd.SetErr(new(bytes.Buffer))
+	okCmd.SetArgs([]string{"add", "--allow-non-github", "--min-age", "0", "file://" + bareDir})
+	require.NoError(t, okCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, okOut.String(), "Installed demo")
 }
 
 func runGit(t *testing.T, dir string, args ...string) {

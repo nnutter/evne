@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/nnutter/evne/internal/cli/skillselect"
+	"github.com/nnutter/evne/internal/config"
 	"github.com/nnutter/evne/internal/githubmeta"
 	"github.com/nnutter/evne/internal/skills"
 )
@@ -40,7 +41,7 @@ func runDiff(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	minAge, err := parseDiffMinAge(cmd, withUpdate)
+	minAge, minAgeForSource, err := resolveDiffMinAge(cmd, withUpdate)
 	if err != nil {
 		return err
 	}
@@ -59,8 +60,9 @@ func runDiff(cmd *cobra.Command, args []string) error {
 	}
 
 	out, err := skills.Diff(cmd.Context(), skillName, paths, skills.DiffOptions{
-		WithUpdate: withUpdate,
-		MinAge:     minAge,
+		WithUpdate:      withUpdate,
+		MinAge:          minAge,
+		MinAgeForSource: minAgeForSource,
 	})
 	if err != nil {
 		return err
@@ -71,22 +73,29 @@ func runDiff(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func parseDiffMinAge(cmd *cobra.Command, withUpdate bool) (time.Duration, error) {
+func resolveDiffMinAge(cmd *cobra.Command, withUpdate bool) (time.Duration, func(string) time.Duration, error) {
 	if !withUpdate {
 		if cmd.Flags().Changed("min-age") {
-			return 0, errors.New("--min-age requires --with-update")
+			return 0, nil, errors.New("--min-age requires --with-update")
 		}
-		return 0, nil
+		return 0, nil, nil
 	}
-	minAgeStr, err := cmd.Flags().GetString("min-age")
+	if cmd.Flags().Changed("min-age") {
+		minAgeStr, err := cmd.Flags().GetString("min-age")
+		if err != nil {
+			return 0, nil, err
+		}
+		minAge, err := githubmeta.ParseDuration(minAgeStr)
+		if err != nil {
+			return 0, nil, fmt.Errorf("invalid --min-age: %w", err)
+		}
+		return minAge, nil, nil
+	}
+	cfg, err := config.LoadDefault()
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	minAge, err := githubmeta.ParseDuration(minAgeStr)
-	if err != nil {
-		return 0, fmt.Errorf("invalid --min-age: %w", err)
-	}
-	return minAge, nil
+	return 0, cfg.MinAgeForSource, nil
 }
 
 func resolveSkillArg(cmd *cobra.Command, args []string, paths skills.Paths) (string, bool, error) {
