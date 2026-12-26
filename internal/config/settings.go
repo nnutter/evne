@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,6 +48,12 @@ type Settings struct {
 // Keys returns the configurable settings in name order.
 func Keys() []Key {
 	return slices.Clone(keys)
+}
+
+// SourcePatterns returns the configured source override patterns in sorted
+// order.
+func SourcePatterns(settings Settings) []string {
+	return slices.Sorted(maps.Keys(settings.sources))
 }
 
 // LookupKey returns the setting named by name.

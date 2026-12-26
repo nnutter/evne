@@ -202,6 +202,37 @@ func TestConfigSourceOverrides(t *testing.T) {
 	assert.NotContains(t, string(contents), "github.com/nnutter/*")
 }
 
+func TestConfigCompletion(t *testing.T) {
+	configHome := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", configHome)
+
+	_, err := runCLI(t, "config", "append", "minimum_release_age_excludes", "trusted-org/*", "exact/repo")
+	require.NoError(t, err)
+	_, err = runCLI(t, "config", "set", "sources.nnutter/skills", "3d")
+	require.NoError(t, err)
+
+	stdout, err := runCLI(t, "__complete", "config", "remove", "")
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "minimum_release_age")
+	assert.Contains(t, stdout, "minimum_release_age_excludes")
+	assert.Contains(t, stdout, "sources.github.com/nnutter/skills")
+
+	stdout, err = runCLI(t, "__complete", "config", "remove", "minimum_release_age_excludes", "")
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "github.com/exact/repo")
+	assert.Contains(t, stdout, "github.com/trusted-org/*")
+
+	stdout, err = runCLI(t, "__complete", "config", "remove", "minimum_release_age_excludes", "github.com/exact/repo", "")
+	require.NoError(t, err)
+	assert.NotContains(t, stdout, "github.com/exact/repo")
+	assert.Contains(t, stdout, "github.com/trusted-org/*")
+
+	stdout, err = runCLI(t, "__complete", "config", "set", "")
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "minimum_release_age")
+}
+
 func runCLI(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 

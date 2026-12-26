@@ -50,9 +50,10 @@ func showCommand() *cobra.Command {
 
 func getCommand() *cobra.Command {
 	return &cobra.Command{
-		Use:   "get <setting>",
-		Short: "Print a setting's value",
-		Args:  cobra.ExactArgs(1),
+		Use:               "get <setting>",
+		Short:             "Print a setting's value",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeConfigArgs(completionModeNone),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			path, err := coreconfig.DefaultPath()
 			if err != nil {
@@ -78,9 +79,10 @@ func getCommand() *cobra.Command {
 
 func setCommand() *cobra.Command {
 	return &cobra.Command{
-		Use:   "set <setting> <value>",
-		Short: "Set a setting's value",
-		Args:  cobra.ExactArgs(2),
+		Use:               "set <setting> <value>",
+		Short:             "Set a setting's value",
+		Args:              cobra.ExactArgs(2),
+		ValidArgsFunction: completeConfigArgs(completionModeNone),
 		RunE: changeSettings(func(settings *coreconfig.Settings, args []string) error {
 			return coreconfig.Set(settings, args[0], args[1:])
 		}),
@@ -89,9 +91,10 @@ func setCommand() *cobra.Command {
 
 func appendCommand() *cobra.Command {
 	return &cobra.Command{
-		Use:   "append <setting> <value>...",
-		Short: "Append values to a list setting",
-		Args:  cobra.MinimumNArgs(2),
+		Use:               "append <setting> <value>...",
+		Short:             "Append values to a list setting",
+		Args:              cobra.MinimumNArgs(2),
+		ValidArgsFunction: completeConfigArgs(completionModeNone),
 		RunE: changeSettings(func(settings *coreconfig.Settings, args []string) error {
 			return coreconfig.Append(settings, args[0], args[1:])
 		}),
@@ -100,10 +103,11 @@ func appendCommand() *cobra.Command {
 
 func removeCommand() *cobra.Command {
 	return &cobra.Command{
-		Use:     "remove <setting> [value...]",
-		Aliases: []string{"rm"},
-		Short:   "Reset a setting or remove list values",
-		Args:    cobra.MinimumNArgs(1),
+		Use:               "remove <setting> [value...]",
+		Aliases:           []string{"rm"},
+		Short:             "Reset a setting or remove list values",
+		Args:              cobra.MinimumNArgs(1),
+		ValidArgsFunction: completeConfigArgs(completionModeRemove),
 		RunE: changeSettings(func(settings *coreconfig.Settings, args []string) error {
 			return coreconfig.Remove(settings, args[0], args[1:])
 		}),
