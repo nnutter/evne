@@ -114,31 +114,39 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("read config %q: %w", path, err)
 	}
 
-	var raw rawFile
-	dec := toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields()
-	if err := dec.Decode(&raw); err != nil {
-		return Config{}, fmt.Errorf("parse config %q: %w", path, err)
-	}
-
-	cfg, err := buildConfig(raw)
+	_, cfg, err := decodeFile(data, path)
 	if err != nil {
-		return Config{}, fmt.Errorf("invalid config %q: %w", path, err)
+		return Config{}, err
 	}
 	return cfg, nil
 }
 
+func decodeFile(data []byte, path string) (rawFile, Config, error) {
+	var raw rawFile
+	dec := toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields()
+	if err := dec.Decode(&raw); err != nil {
+		return rawFile{}, Config{}, fmt.Errorf("parse config %q: %w", path, err)
+	}
+
+	cfg, err := buildConfig(raw)
+	if err != nil {
+		return rawFile{}, Config{}, fmt.Errorf("invalid config %q: %w", path, err)
+	}
+	return raw, cfg, nil
+}
+
 type rawFile struct {
 	Settings rawSettings          `toml:"settings"`
-	Sources  map[string]rawSource `toml:"sources"`
+	Sources  map[string]rawSource `toml:"sources,omitempty"`
 }
 
 type rawSettings struct {
-	MinimumReleaseAge         *string  `toml:"minimum_release_age"`
-	MinimumReleaseAgeExcludes []string `toml:"minimum_release_age_excludes"`
+	MinimumReleaseAge         *string  `toml:"minimum_release_age,omitempty"`
+	MinimumReleaseAgeExcludes []string `toml:"minimum_release_age_excludes,omitempty"`
 }
 
 type rawSource struct {
-	MinimumReleaseAge *string `toml:"minimum_release_age"`
+	MinimumReleaseAge *string `toml:"minimum_release_age,omitempty"`
 }
 
 func buildConfig(raw rawFile) (Config, error) {
