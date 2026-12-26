@@ -148,6 +148,60 @@ func TestConfigRejectsInvalidChangesAndInvalidFile(t *testing.T) {
 	assert.Equal(t, "[settings\n", string(after))
 }
 
+func TestConfigSourceOverrides(t *testing.T) {
+	configHome := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", configHome)
+
+	stdout, err := runCLI(t, "config", "set", "sources.nnutter/skills", "3d")
+	require.NoError(t, err)
+	assert.Empty(t, stdout)
+
+	stdout, err = runCLI(t, "config", "get", "sources.github.com/nnutter/skills")
+	require.NoError(t, err)
+	assert.Equal(t, "3d\n", stdout)
+
+	_, err = runCLI(t, "config", "set", "sources.NNutter/Skills.git", "5d")
+	require.NoError(t, err)
+	stdout, err = runCLI(t, "config", "get", "sources.nnutter/skills")
+	require.NoError(t, err)
+	assert.Equal(t, "5d\n", stdout)
+
+	_, err = runCLI(t, "config", "set", "sources.nnutter/*", "0")
+	require.NoError(t, err)
+	stdout, err = runCLI(t, "config", "get", "sources.github.com/nnutter/*")
+	require.NoError(t, err)
+	assert.Equal(t, "0\n", stdout)
+
+	stdout, err = runCLI(t, "config", "show")
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "nnutter/skills")
+	assert.Contains(t, stdout, "nnutter/*")
+
+	_, err = runCLI(t, "config", "remove", "sources.github.com/nnutter/*")
+	require.NoError(t, err)
+	stdout, err = runCLI(t, "config", "get", "sources.nnutter/*")
+	require.NoError(t, err)
+	assert.Empty(t, stdout)
+
+	_, err = runCLI(t, "config", "append", "sources.nnutter/skills", "1d")
+	require.ErrorContains(t, err, "only list settings")
+	_, err = runCLI(t, "config", "remove", "sources.nnutter/skills", "1d")
+	require.ErrorContains(t, err, "takes no value")
+	_, err = runCLI(t, "config", "set", "sources.*/*", "0")
+	require.ErrorContains(t, err, "invalid owner")
+	_, err = runCLI(t, "config", "get", "sources.*/*")
+	require.ErrorContains(t, err, "invalid owner")
+	_, err = runCLI(t, "config", "set", "sources.nnutter/other", "soon")
+	require.ErrorContains(t, err, "invalid duration")
+
+	contents, err := os.ReadFile(filepath.Join(configHome, "evne", "config.toml"))
+	require.NoError(t, err)
+	assert.Contains(t, string(contents), "sources")
+	assert.Contains(t, string(contents), "5d")
+	assert.NotContains(t, string(contents), "github.com/nnutter/*")
+}
+
 func runCLI(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 

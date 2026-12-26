@@ -57,15 +57,23 @@ func LookupKey(name string) (Key, error) {
 		}
 	}
 	return Key{}, fmt.Errorf(
-		"unknown config setting %q; valid settings are: %s",
+		"unknown config setting %q; valid settings are: %s, %s",
 		name,
 		strings.Join(keyNames(), ", "),
+		sourceSettingPrefix+"<pattern>",
 	)
 }
 
 // Get returns the values stored for name. A duration setting always reports
 // one value; a list setting reports none when it is empty.
 func Get(settings Settings, name string) ([]string, error) {
+	canonical, isSource, err := sourceSettingPattern(name)
+	if err != nil {
+		return nil, err
+	}
+	if isSource {
+		return sourceSettingValue(settings, canonical), nil
+	}
 	key, err := LookupKey(name)
 	if err != nil {
 		return nil, err
@@ -76,6 +84,13 @@ func Get(settings Settings, name string) ([]string, error) {
 // Set replaces the value of name. A duration setting takes one value; a list
 // setting takes the values that replace it.
 func Set(settings *Settings, name string, values []string) error {
+	canonical, isSource, err := sourceSettingPattern(name)
+	if err != nil {
+		return err
+	}
+	if isSource {
+		return setSourceSetting(settings, name, canonical, values)
+	}
 	key, err := LookupKey(name)
 	if err != nil {
 		return err
@@ -86,6 +101,13 @@ func Set(settings *Settings, name string, values []string) error {
 // Append adds values to a list setting. A duration setting has nothing to
 // append to.
 func Append(settings *Settings, name string, values []string) error {
+	_, isSource, err := sourceSettingPattern(name)
+	if err != nil {
+		return err
+	}
+	if isSource {
+		return fmt.Errorf("setting %q is not a list; only list settings can be appended", name)
+	}
 	key, err := LookupKey(name)
 	if err != nil {
 		return err
@@ -96,6 +118,13 @@ func Append(settings *Settings, name string, values []string) error {
 // Remove resets name to its default, or removes matching values from a list
 // setting. Duration settings take no values because they always hold one.
 func Remove(settings *Settings, name string, values []string) error {
+	canonical, isSource, err := sourceSettingPattern(name)
+	if err != nil {
+		return err
+	}
+	if isSource {
+		return removeSourceSetting(settings, name, canonical, values)
+	}
 	key, err := LookupKey(name)
 	if err != nil {
 		return err
@@ -368,4 +397,69 @@ func removePatternValues(current, remove []string) ([]string, error) {
 	return slices.DeleteFunc(normalized, func(pattern string) bool {
 		return slices.Contains(remove, pattern)
 	}), nil
+}
+
+const sourceSettingPrefix = "sources."
+
+func sourceSettingPattern(name string) (string, bool, error) {
+	raw, ok := strings.CutPrefix(name, sourceSettingPrefix)
+	if !ok {
+		return "", false, nil
+	}
+	canonical, _, err := normalizePattern(raw)
+	if err != nil {
+		return "", true, fmt.Errorf("setting %q: %w", name, err)
+	}
+	return canonical, true, nil
+}
+
+func sourceSettingValue(settings Settings, canonical string) []string {
+	_, age, found := findSourceSetting(settings.sources, canonical)
+	if !found {
+		return nil
+	}
+	if age == nil {
+		return nil
+	}
+	return []string{*age}
+}
+
+func setSourceSetting(settings *Settings, name, canonical string, values []string) error {
+	age, err := durationValue(name, values)
+	if err != nil {
+		return err
+	}
+	if settings.sources == nil {
+		settings.sources = make(map[string]*string)
+	}
+	pattern, _, found := findSourceSetting(settings.sources, canonical)
+	if !found {
+		pattern = canonical
+	}
+	settings.sources[pattern] = new(age)
+	return nil
+}
+
+func removeSourceSetting(settings *Settings, name, canonical string, values []string) error {
+	if len(values) != 0 {
+		return fmt.Errorf("setting %q takes no value", name)
+	}
+	pattern, _, found := findSourceSetting(settings.sources, canonical)
+	if found {
+		delete(settings.sources, pattern)
+	}
+	return nil
+}
+
+func findSourceSetting(sources map[string]*string, canonical string) (string, *string, bool) {
+	for pattern, age := range sources {
+		normalized, _, err := normalizePattern(pattern)
+		if err != nil {
+			continue
+		}
+		if normalized == canonical {
+			return pattern, age, true
+		}
+	}
+	return "", nil, false
 }
