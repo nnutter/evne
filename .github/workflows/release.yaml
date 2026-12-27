@@ -31,7 +31,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Install mise
-        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
         with:
           auto_update: true
           # A cache from a pull request could reach the published artifacts.
@@ -70,7 +70,7 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Sign the release manifest
-        uses: jdx/packslip@85105b1b987eb6f1e7c90e8a7bb84ac204370749 # v1.11.6
+        uses: jdx/packslip@a7e9e3f5f813570fac1f36705974c97199b21c0e # v1.13.0
         with:
           artifacts: dist/*.tar.gz
           bin: ${{ env.BINARY }}
@@ -95,7 +95,7 @@ jobs:
       - name: Generate a token for the tap trigger
         if: vars.APP_CLIENT_ID != ''
         id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
