@@ -42,6 +42,7 @@ type Key struct {
 type Settings struct {
 	minimumReleaseAge         string
 	minimumReleaseAgeExcludes []string
+	extraFilesExcludes        []string
 	sources                   map[string]*string
 }
 
@@ -197,6 +198,11 @@ var keys = []Key{
 		"Source patterns excluded from minimum_release_age",
 		func(settings *Settings) *[]string { return &settings.minimumReleaseAgeExcludes },
 	),
+	listSetting(
+		"extra_files_excludes",
+		"Source patterns excluded from extra-file approval",
+		func(settings *Settings) *[]string { return &settings.extraFilesExcludes },
+	),
 }
 
 func durationSetting(name, description string, value func(*Settings) *string) Key {
@@ -285,6 +291,7 @@ func settingsFromRaw(raw rawFile) Settings {
 		settings.minimumReleaseAge = strings.TrimSpace(*raw.Settings.MinimumReleaseAge)
 	}
 	settings.minimumReleaseAgeExcludes = slices.Clone(raw.Settings.MinimumReleaseAgeExcludes)
+	settings.extraFilesExcludes = slices.Clone(raw.Settings.ExtraFilesExcludes)
 	for pattern, entry := range raw.Sources {
 		var age *string
 		if entry.MinimumReleaseAge != nil {
@@ -302,6 +309,7 @@ func rawFromSettings(settings Settings) (rawFile, error) {
 		Settings: rawSettings{
 			MinimumReleaseAge:         new(age),
 			MinimumReleaseAgeExcludes: slices.Clone(settings.minimumReleaseAgeExcludes),
+			ExtraFilesExcludes:        slices.Clone(settings.extraFilesExcludes),
 		},
 	}
 	if len(settings.sources) > 0 {

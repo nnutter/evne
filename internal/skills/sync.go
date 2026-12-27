@@ -51,22 +51,23 @@ const (
 
 // SyncOptions configures Sync behavior.
 type SyncOptions struct {
-	DryRun              bool
-	Update              bool
-	Discover            bool
-	AddDiscovered       []string
-	SkipSources         []string
-	Filter              FilterOptions
-	MinAge              time.Duration
-	MinAgeForSource     func(source string) time.Duration
-	AllowNonGitHub      bool
-	AllowExtraFiles     bool
-	ApproveNonGitHub    func(req NonGitHubSourceRequest) (bool, error)
-	ApproveExtraFiles   func(req ExtraFilesRequest) (bool, error)
-	Resolver            GitHubResolver
-	Now                 func() time.Time
-	SelectNewSkills     func(source string, names []string) ([]string, error)
-	SelectRemovedSkills func(source string, names []string) ([]string, error)
+	DryRun                      bool
+	Update                      bool
+	Discover                    bool
+	AddDiscovered               []string
+	SkipSources                 []string
+	Filter                      FilterOptions
+	MinAge                      time.Duration
+	MinAgeForSource             func(source string) time.Duration
+	AllowNonGitHub              bool
+	AllowExtraFiles             bool
+	ExtraFilesExcludedForSource func(source string) bool
+	ApproveNonGitHub            func(req NonGitHubSourceRequest) (bool, error)
+	ApproveExtraFiles           func(req ExtraFilesRequest) (bool, error)
+	Resolver                    GitHubResolver
+	Now                         func() time.Time
+	SelectNewSkills             func(source string, names []string) ([]string, error)
+	SelectRemovedSkills         func(source string, names []string) ([]string, error)
 }
 
 // SyncSkillResult reports the sync outcome for a single skill.
@@ -266,6 +267,9 @@ func validateSyncOptions(opts SyncOptions) error {
 	}
 	if opts.AllowExtraFiles {
 		return errors.New("--allow-extra-files requires --update")
+	}
+	if opts.ExtraFilesExcludedForSource != nil {
+		return errors.New("extra-file exclusions require --update")
 	}
 	return nil
 }
@@ -573,9 +577,11 @@ func applyHashChangedUpdate(
 	}
 	changes := DiffExtraFiles(existing, sk.Files)
 	reason := formatUpdateReasonWithDelay(target.entry.Commit, sk.Commit, res)
+	sourceLabel := cmp.Or(target.entry.Source, target.entry.SourceURL)
+	allowExtraFiles := extraFilesAllowedForSource(sourceLabel, opts.AllowExtraFiles, opts.ExtraFilesExcludedForSource)
 
 	if opts.DryRun {
-		if needsExtraFileApproval(changes, opts.AllowExtraFiles) {
+		if needsExtraFileApproval(changes, allowExtraFiles) {
 			reason = fmt.Sprintf("%s; requires approval: %d non-SKILL.md change(s)", reason, len(changes))
 		}
 		results[target.name] = SyncSkillResult{
@@ -586,8 +592,7 @@ func applyHashChangedUpdate(
 		return false, nil
 	}
 
-	sourceLabel := cmp.Or(target.entry.Source, target.entry.SourceURL)
-	approved, err := checkExtraFilesApproval(target.name, sourceLabel, "update", changes, opts.AllowExtraFiles, opts.ApproveExtraFiles)
+	approved, err := checkExtraFilesApproval(target.name, sourceLabel, "update", changes, allowExtraFiles, opts.ApproveExtraFiles)
 	if err != nil {
 		return false, err
 	}
@@ -741,9 +746,10 @@ func handleNewSourceSkills(
 
 	template := batch.targets[0].entry
 	sourceLabel := cmp.Or(template.Source, template.SourceURL)
+	allowExtraFiles := extraFilesAllowedForSource(sourceLabel, opts.AllowExtraFiles, opts.ExtraFilesExcludedForSource)
 
 	if opts.DryRun {
-		recordDryRunNewSkills(sourceLabel, candidates, opts.AllowExtraFiles, results)
+		recordDryRunNewSkills(sourceLabel, candidates, allowExtraFiles, results)
 		return false, nil
 	}
 
@@ -754,7 +760,7 @@ func handleNewSourceSkills(
 
 	lockUpdated := false
 	for _, sk := range chosen {
-		approved, approveErr := checkExtraFilesApproval(sk.Name, sourceLabel, "install", ExtraFiles(sk.Files), opts.AllowExtraFiles, opts.ApproveExtraFiles)
+		approved, approveErr := checkExtraFilesApproval(sk.Name, sourceLabel, "install", ExtraFiles(sk.Files), allowExtraFiles, opts.ApproveExtraFiles)
 		if approveErr != nil {
 			*syncErrors = append(*syncErrors, SyncError{Target: sk.Name, Err: approveErr})
 			continue

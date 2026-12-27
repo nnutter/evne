@@ -28,7 +28,7 @@ func NewCommand() *cobra.Command {
 }
 
 func runAdd(cmd *cobra.Command, args []string) error {
-	minAge, minAgeForSource, err := resolveAddMinAge(cmd)
+	minAge, minAgeForSource, extraFilesExcludedForSource, err := resolveAddPolicy(cmd)
 	if err != nil {
 		return err
 	}
@@ -45,10 +45,11 @@ func runAdd(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	installed, err := skills.Add(cmd.Context(), args[0], paths, skills.AddOptions{
-		MinAge:          minAge,
-		MinAgeForSource: minAgeForSource,
-		AllowNonGitHub:  allowNonGitHub,
-		AllowExtraFiles: allowExtraFiles,
+		MinAge:                      minAge,
+		MinAgeForSource:             minAgeForSource,
+		AllowNonGitHub:              allowNonGitHub,
+		AllowExtraFiles:             allowExtraFiles,
+		ExtraFilesExcludedForSource: extraFilesExcludedForSource,
 		ApproveNonGitHub: func(req skills.NonGitHubSourceRequest) (bool, error) {
 			return approval.ConfirmNonGitHub(cmd.InOrStdin(), cmd.ErrOrStderr(), req.Source, req.URL, req.Action)
 		},
@@ -65,21 +66,21 @@ func runAdd(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func resolveAddMinAge(cmd *cobra.Command) (time.Duration, func(string) time.Duration, error) {
+func resolveAddPolicy(cmd *cobra.Command) (time.Duration, func(string) time.Duration, func(string) bool, error) {
 	if cmd.Flags().Changed("min-age") {
 		minAgeStr, err := cmd.Flags().GetString("min-age")
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		minAge, err := githubmeta.ParseDuration(minAgeStr)
 		if err != nil {
-			return 0, nil, fmt.Errorf("invalid --min-age: %w", err)
+			return 0, nil, nil, fmt.Errorf("invalid --min-age: %w", err)
 		}
-		return minAge, nil, nil
+		return minAge, nil, nil, nil
 	}
 	cfg, err := config.LoadDefault()
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
-	return 0, cfg.MinAgeForSource, nil
+	return 0, cfg.MinAgeForSource, cfg.ExtraFilesExcludedForSource, nil
 }

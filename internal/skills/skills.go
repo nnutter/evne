@@ -49,14 +49,15 @@ type InstalledSkill struct {
 
 // AddOptions configures Add behavior.
 type AddOptions struct {
-	MinAge            time.Duration
-	MinAgeForSource   func(source string) time.Duration
-	AllowNonGitHub    bool
-	AllowExtraFiles   bool
-	ApproveNonGitHub  func(req NonGitHubSourceRequest) (bool, error)
-	ApproveExtraFiles func(req ExtraFilesRequest) (bool, error)
-	Resolver          GitHubResolver
-	Now               func() time.Time
+	MinAge                      time.Duration
+	MinAgeForSource             func(source string) time.Duration
+	AllowNonGitHub              bool
+	AllowExtraFiles             bool
+	ExtraFilesExcludedForSource func(source string) bool
+	ApproveNonGitHub            func(req NonGitHubSourceRequest) (bool, error)
+	ApproveExtraFiles           func(req ExtraFilesRequest) (bool, error)
+	Resolver                    GitHubResolver
+	Now                         func() time.Time
 }
 
 // Add fetches all skills from rawSource, installs them into paths.SkillsDir,
@@ -78,9 +79,10 @@ func Add(ctx context.Context, rawSource string, paths Paths, opts AddOptions) ([
 		return nil, err
 	}
 
+	allowExtraFiles := extraFilesAllowedForSource(spec.Source, opts.AllowExtraFiles, opts.ExtraFilesExcludedForSource)
 	installed := make([]InstalledSkill, 0, len(fetched))
 	for _, sk := range fetched {
-		approved, err := checkExtraFilesApproval(sk.Name, spec.Source, "install", ExtraFiles(sk.Files), opts.AllowExtraFiles, opts.ApproveExtraFiles)
+		approved, err := checkExtraFilesApproval(sk.Name, spec.Source, "install", ExtraFiles(sk.Files), allowExtraFiles, opts.ApproveExtraFiles)
 		if err != nil {
 			return nil, err
 		}

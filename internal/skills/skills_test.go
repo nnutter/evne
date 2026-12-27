@@ -103,6 +103,24 @@ func TestAddExtraFilesRequiresApproval(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, installed, 2)
 	assert.FileExists(t, filepath.Join(paths.SkillsDir, "script", "run.mjs"))
+
+	// Excluding the source bypasses approval without prompting.
+	excludedPrompted := false
+	installed, err = skills.Add(t.Context(), repoURL, paths, skills.AddOptions{
+		AllowNonGitHub: true,
+		ExtraFilesExcludedForSource: func(source string) bool {
+			assert.Equal(t, strings.TrimSuffix(repoURL, ".git"), source)
+			return true
+		},
+		ApproveExtraFiles: func(_ skills.ExtraFilesRequest) (bool, error) {
+			excludedPrompted = true
+			return false, nil
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, installed, 2)
+	assert.False(t, excludedPrompted)
+	assert.FileExists(t, filepath.Join(paths.SkillsDir, "script", "run.mjs"))
 }
 
 func createBareRepo(t *testing.T, files map[string]string) string {
