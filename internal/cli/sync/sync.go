@@ -64,10 +64,11 @@ func runSync(cmd *cobra.Command, _ []string) error {
 }
 
 type syncPolicyFlags struct {
-	minAge          time.Duration
-	minAgeForSource func(source string) time.Duration
-	allowNonGitHub  bool
-	allowExtraFiles bool
+	minAge                      time.Duration
+	minAgeForSource             func(source string) time.Duration
+	extraFilesExcludedForSource func(source string) bool
+	allowNonGitHub              bool
+	allowExtraFiles             bool
 }
 
 func parseSyncOptions(cmd *cobra.Command) (skills.SyncOptions, error) {
@@ -104,15 +105,16 @@ func parseSyncOptions(cmd *cobra.Command) (skills.SyncOptions, error) {
 		return skills.SyncOptions{}, err
 	}
 	return skills.SyncOptions{
-		DryRun:          dryRun,
-		Update:          update,
-		Discover:        discover,
-		AddDiscovered:   addDiscovered,
-		SkipSources:     skipSources,
-		MinAge:          policyFlags.minAge,
-		MinAgeForSource: policyFlags.minAgeForSource,
-		AllowNonGitHub:  policyFlags.allowNonGitHub,
-		AllowExtraFiles: policyFlags.allowExtraFiles,
+		DryRun:                      dryRun,
+		Update:                      update,
+		Discover:                    discover,
+		AddDiscovered:               addDiscovered,
+		SkipSources:                 skipSources,
+		MinAge:                      policyFlags.minAge,
+		MinAgeForSource:             policyFlags.minAgeForSource,
+		AllowNonGitHub:              policyFlags.allowNonGitHub,
+		AllowExtraFiles:             policyFlags.allowExtraFiles,
+		ExtraFilesExcludedForSource: policyFlags.extraFilesExcludedForSource,
 		Filter: skills.FilterOptions{
 			Skills:  skillNames,
 			Sources: sources,
@@ -132,7 +134,7 @@ func parseSyncPolicyFlags(cmd *cobra.Command, update bool) (syncPolicyFlags, err
 	if !update {
 		return syncPolicyFlags{}, rejectUpdateOnlyPolicyFlags(cmd)
 	}
-	minAge, minAgeForSource, err := resolveSyncMinAge(cmd)
+	minAge, minAgeForSource, extraFilesExcludedForSource, err := resolveSyncPolicy(cmd)
 	if err != nil {
 		return syncPolicyFlags{}, err
 	}
@@ -145,30 +147,31 @@ func parseSyncPolicyFlags(cmd *cobra.Command, update bool) (syncPolicyFlags, err
 		return syncPolicyFlags{}, err
 	}
 	return syncPolicyFlags{
-		minAge:          minAge,
-		minAgeForSource: minAgeForSource,
-		allowNonGitHub:  allowNonGitHub,
-		allowExtraFiles: allowExtraFiles,
+		minAge:                      minAge,
+		minAgeForSource:             minAgeForSource,
+		extraFilesExcludedForSource: extraFilesExcludedForSource,
+		allowNonGitHub:              allowNonGitHub,
+		allowExtraFiles:             allowExtraFiles,
 	}, nil
 }
 
-func resolveSyncMinAge(cmd *cobra.Command) (time.Duration, func(string) time.Duration, error) {
+func resolveSyncPolicy(cmd *cobra.Command) (time.Duration, func(string) time.Duration, func(string) bool, error) {
 	if cmd.Flags().Changed("min-age") {
 		minAgeStr, err := cmd.Flags().GetString("min-age")
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		minAge, err := githubmeta.ParseDuration(minAgeStr)
 		if err != nil {
-			return 0, nil, fmt.Errorf("invalid --min-age: %w", err)
+			return 0, nil, nil, fmt.Errorf("invalid --min-age: %w", err)
 		}
-		return minAge, nil, nil
+		return minAge, nil, nil, nil
 	}
 	cfg, err := config.LoadDefault()
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
-	return 0, cfg.MinAgeForSource, nil
+	return 0, cfg.MinAgeForSource, cfg.ExtraFilesExcludedForSource, nil
 }
 
 func rejectUpdateOnlyPolicyFlags(cmd *cobra.Command) error {

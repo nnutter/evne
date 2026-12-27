@@ -64,6 +64,13 @@ func TestConfigSetGetAppendRemoveAndRmAlias(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, stdout)
 
+	stdout, err = runCLI(t, "config", "append", "extra_files_excludes", "trusted-org/*")
+	require.NoError(t, err)
+	assert.Empty(t, stdout)
+	stdout, err = runCLI(t, "config", "get", "extra_files_excludes")
+	require.NoError(t, err)
+	assert.Equal(t, "github.com/trusted-org/*\n", stdout)
+
 	_, err = runCLI(t, "config", "remove", "minimum_release_age")
 	require.NoError(t, err)
 	stdout, err = runCLI(t, "config", "get", "minimum_release_age")
@@ -216,6 +223,7 @@ func TestConfigCompletion(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, stdout, "minimum_release_age")
 	assert.Contains(t, stdout, "minimum_release_age_excludes")
+	assert.Contains(t, stdout, "extra_files_excludes")
 	assert.Contains(t, stdout, "sources.github.com/nnutter/skills")
 
 	stdout, err = runCLI(t, "__complete", "config", "remove", "minimum_release_age_excludes", "")

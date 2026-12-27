@@ -47,6 +47,10 @@ minimum_release_age_excludes = [
   "github.com/trusted-org/*",
   "exact-excluded/repo",
 ]
+extra_files_excludes = [
+  "github.com/trusted-org/*",
+  "exact-extra/repo",
+]
 
 [sources]
 "github.com/nnutter/*" = { minimum_release_age = "0" }
@@ -79,6 +83,13 @@ minimum_release_age_excludes = [
 	assert.Equal(t, 10*24*time.Hour, cfg.MinAgeForSource("other/skills"))
 	// Unparseable source falls back to global default.
 	assert.Equal(t, 10*24*time.Hour, cfg.MinAgeForSource("invalid"))
+
+	// Extra-file exclusions apply to matching exact and owner-wildcard sources.
+	assert.True(t, cfg.ExtraFilesExcludedForSource("trusted-org/slow-repo"))
+	assert.True(t, cfg.ExtraFilesExcludedForSource("www.github.com/Trusted-Org/Other.git"))
+	assert.True(t, cfg.ExtraFilesExcludedForSource("exact-extra/repo"))
+	assert.False(t, cfg.ExtraFilesExcludedForSource("nnutter/untrusted-fork"))
+	assert.False(t, cfg.ExtraFilesExcludedForSource("invalid"))
 }
 
 func TestLoadExplicitZeroGlobalDefault(t *testing.T) {
@@ -133,6 +144,11 @@ func TestLoadRejectsInvalidConfigs(t *testing.T) {
 			name:    "wildcard owner rejected",
 			content: "[settings]\nminimum_release_age_excludes = [\"*/*\"]\n",
 			wantErr: "invalid owner",
+		},
+		{
+			name:    "invalid extra files exclude pattern",
+			content: "[settings]\nextra_files_excludes = [\"*/*\"]\n",
+			wantErr: "settings.extra_files_excludes",
 		},
 		{
 			name:    "wildcard owner with host rejected",
@@ -190,6 +206,14 @@ func TestSettingsRoundTripAndListOperations(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"github.com/exact-excluded/repo", "github.com/trusted-org/*"}, values)
 
+	require.NoError(t, config.Append(&settings, "extra_files_excludes", []string{
+		"trusted-org/*",
+		"exact-extra/repo",
+	}))
+	values, err = config.Get(settings, "extra_files_excludes")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"github.com/exact-extra/repo", "github.com/trusted-org/*"}, values)
+
 	require.NoError(t, config.Remove(&settings, "minimum_release_age_excludes", []string{"TRUSTED-ORG/*"}))
 	values, err = config.Get(settings, "minimum_release_age_excludes")
 	require.NoError(t, err)
@@ -209,6 +233,9 @@ func TestSettingsRoundTripAndListOperations(t *testing.T) {
 	values, err = config.Get(readBack, "minimum_release_age_excludes")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"github.com/exact-excluded/repo"}, values)
+	values, err = config.Get(readBack, "extra_files_excludes")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"github.com/exact-extra/repo", "github.com/trusted-org/*"}, values)
 
 	runtimeCfg, err := config.Load(path)
 	require.NoError(t, err)

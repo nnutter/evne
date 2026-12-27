@@ -33,6 +33,13 @@ func effectiveMinAge(sourceName string, fixed time.Duration, fn func(string) tim
 	return fixed
 }
 
+func extraFilesAllowedForSource(sourceLabel string, allow bool, excludedForSource func(string) bool) bool {
+	if allow {
+		return true
+	}
+	return excludedForSource != nil && excludedForSource(sourceLabel)
+}
+
 func resolveGitHubDelay(
 	ctx context.Context,
 	resolver GitHubResolver,

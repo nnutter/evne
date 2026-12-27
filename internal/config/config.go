@@ -1,5 +1,6 @@
 // Package config loads evne's TOML configuration for minimum_release_age
-// defaults, exclusions, and per-owner or per-source overrides.
+// defaults, source exclusions, extra-file approval exclusions, and per-owner
+// or per-source overrides.
 package config
 
 import (
@@ -23,18 +24,35 @@ const (
 	wwwGitHubHost  = "www.github.com"
 )
 
-// Config holds validated minimum_release_age settings and per-source overrides.
+// Config holds validated minimum_release_age settings, extra-file approval
+// exclusions, and per-source overrides.
 type Config struct {
-	defaultMinAge  time.Duration
-	exactOverrides map[string]time.Duration
-	ownerOverrides map[string]time.Duration
-	exactExcludes  map[string]struct{}
-	ownerExcludes  map[string]struct{}
+	defaultMinAge           time.Duration
+	exactOverrides          map[string]time.Duration
+	ownerOverrides          map[string]time.Duration
+	exactExcludes           map[string]struct{}
+	ownerExcludes           map[string]struct{}
+	extraFilesExactExcludes map[string]struct{}
+	extraFilesOwnerExcludes map[string]struct{}
 }
 
 // DefaultMinAge returns the global minimum_release_age duration.
 func (c Config) DefaultMinAge() time.Duration {
 	return c.defaultMinAge
+}
+
+// ExtraFilesExcludedForSource reports whether sourceName is excluded from the
+// non-SKILL.md extra-files approval check.
+func (c Config) ExtraFilesExcludedForSource(sourceName string) bool {
+	exactKey, ownerKey, ok := normalizeSourceKey(sourceName)
+	if !ok {
+		return false
+	}
+	if _, found := c.extraFilesExactExcludes[exactKey]; found {
+		return true
+	}
+	_, found := c.extraFilesOwnerExcludes[ownerKey]
+	return found
 }
 
 // MinAgeForSource returns the effective minimum_release_age for sourceName,
@@ -64,11 +82,13 @@ func (c Config) MinAgeForSource(sourceName string) time.Duration {
 // no overrides or exclusions).
 func Default() Config {
 	return Config{
-		defaultMinAge:  githubmeta.DefaultMinAge,
-		exactOverrides: make(map[string]time.Duration),
-		ownerOverrides: make(map[string]time.Duration),
-		exactExcludes:  make(map[string]struct{}),
-		ownerExcludes:  make(map[string]struct{}),
+		defaultMinAge:           githubmeta.DefaultMinAge,
+		exactOverrides:          make(map[string]time.Duration),
+		ownerOverrides:          make(map[string]time.Duration),
+		exactExcludes:           make(map[string]struct{}),
+		ownerExcludes:           make(map[string]struct{}),
+		extraFilesExactExcludes: make(map[string]struct{}),
+		extraFilesOwnerExcludes: make(map[string]struct{}),
 	}
 }
 
@@ -143,6 +163,7 @@ type rawFile struct {
 type rawSettings struct {
 	MinimumReleaseAge         *string  `toml:"minimum_release_age,omitempty"`
 	MinimumReleaseAgeExcludes []string `toml:"minimum_release_age_excludes,omitempty"`
+	ExtraFilesExcludes        []string `toml:"extra_files_excludes,omitempty"`
 }
 
 type rawSource struct {
@@ -161,6 +182,9 @@ func buildConfig(raw rawFile) (Config, error) {
 	if err := applyExcludes(&cfg, raw.Settings.MinimumReleaseAgeExcludes); err != nil {
 		return Config{}, err
 	}
+	if err := applyExtraFilesExcludes(&cfg, raw.Settings.ExtraFilesExcludes); err != nil {
+		return Config{}, err
+	}
 	if err := applySourceOverrides(&cfg, raw.Sources); err != nil {
 		return Config{}, err
 	}
@@ -168,16 +192,24 @@ func buildConfig(raw rawFile) (Config, error) {
 }
 
 func applyExcludes(cfg *Config, patterns []string) error {
+	return applyPatternExcludes(patterns, "settings.minimum_release_age_excludes", cfg.exactExcludes, cfg.ownerExcludes)
+}
+
+func applyExtraFilesExcludes(cfg *Config, patterns []string) error {
+	return applyPatternExcludes(patterns, "settings.extra_files_excludes", cfg.extraFilesExactExcludes, cfg.extraFilesOwnerExcludes)
+}
+
+func applyPatternExcludes(patterns []string, setting string, exact, owner map[string]struct{}) error {
 	for _, rawPattern := range patterns {
 		key, isWildcard, err := normalizePattern(rawPattern)
 		if err != nil {
-			return fmt.Errorf("settings.minimum_release_age_excludes: %w", err)
+			return fmt.Errorf("%s: %w", setting, err)
 		}
 		if isWildcard {
-			cfg.ownerExcludes[key] = struct{}{}
+			owner[key] = struct{}{}
 			continue
 		}
-		cfg.exactExcludes[key] = struct{}{}
+		exact[key] = struct{}{}
 	}
 	return nil
 }

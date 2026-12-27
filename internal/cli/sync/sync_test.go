@@ -492,6 +492,73 @@ func TestSyncCommandPolicyFlagsAndNonGitHubApproval(t *testing.T) {
 	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "demo", "run.mjs"))
 }
 
+func TestSyncCommandConfigExtraFilesExcludes(t *testing.T) {
+	home := t.TempDir()
+	stateHome := t.TempDir()
+	configHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", configHome)
+
+	workDir, bareDir := initRepoWithSkill(t, "demo", "---\nname: demo\n---\n# v1\n")
+
+	addCmd := cli.New("v0.1.0")
+	addCmd.SetOut(new(bytes.Buffer))
+	addCmd.SetErr(new(bytes.Buffer))
+	addCmd.SetArgs([]string{"add", "--allow-non-github", "file://" + bareDir})
+	require.NoError(t, addCmd.ExecuteContext(t.Context()))
+
+	lockPath, err := lockfile.DefaultPath()
+	require.NoError(t, err)
+	lock, err := lockfile.Read(lockPath)
+	require.NoError(t, err)
+	entry := lock.Skills["demo"]
+	entry.Source = "nnutter/demo"
+	lock.Skills["demo"] = entry
+	require.NoError(t, lockfile.Write(lockPath, lock))
+
+	cfgPath := filepath.Join(configHome, "evne", "config.toml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o750))
+	require.NoError(t, os.WriteFile(
+		cfgPath,
+		[]byte("[settings]\nextra_files_excludes = [\"nnutter/*\"]\n"),
+		0o600,
+	))
+
+	require.NoError(t, os.WriteFile(
+		filepath.Join(workDir, "skills", "demo", "run.mjs"),
+		[]byte("export const v = 1;\n"),
+		0o600,
+	))
+	betaFile := filepath.Join(workDir, "skills", "beta", "SKILL.md")
+	require.NoError(t, os.MkdirAll(filepath.Dir(betaFile), 0o750))
+	require.NoError(t, os.WriteFile(betaFile, []byte("---\nname: beta\n---\n# Beta\n"), 0o600))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(workDir, "skills", "beta", "doctor.js"),
+		[]byte("evil()\n"),
+		0o600,
+	))
+	runGit(t, workDir, "add", "-A")
+	runGit(t, workDir, "commit", "-q", "-m", "Add script and beta")
+	runGit(t, workDir, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+	var stdout, stderr bytes.Buffer
+	syncCmd := cli.New("v0.1.0")
+	syncCmd.SetOut(&stdout)
+	syncCmd.SetErr(&stderr)
+	syncCmd.SetArgs([]string{
+		"sync", "--update", "--allow-non-github",
+		"--source", "file://" + bareDir,
+		"--add-discovered", "file://" + bareDir,
+	})
+	require.NoError(t, syncCmd.ExecuteContext(t.Context()))
+	assert.Contains(t, stdout.String(), "updated demo")
+	assert.Contains(t, stdout.String(), "installed beta")
+	assert.Empty(t, stderr.String())
+	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "demo", "run.mjs"))
+	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "beta", "doctor.js"))
+}
+
 func TestSyncCommandUsesConfigOverridesAndFailsClosed(t *testing.T) {
 	home := t.TempDir()
 	stateHome := t.TempDir()
