@@ -114,6 +114,30 @@ func (e *NoEligibleCommitError) Error() string {
 	)
 }
 
+// ActivityPageLimitError reports that scanning branch activity reached the
+// pagination cap before finding a commit older than the minimum-age cutoff.
+type ActivityPageLimitError struct {
+	Owner          string
+	Repo           string
+	Ref            string
+	Pages          int
+	LatestCommit   string
+	LatestPushedAt time.Time
+	MinAge         time.Duration
+}
+
+// Error implements error.
+func (e *ActivityPageLimitError) Error() string {
+	return fmt.Sprintf(
+		"exceeded %d activity pages for %s/%s ref %q within %s delay window; pass --min-age 0 to override",
+		e.Pages,
+		e.Owner,
+		e.Repo,
+		e.Ref,
+		FormatAge(e.MinAge),
+	)
+}
+
 // UnverifiedRefError reports that GitHub server-side timestamps could not be
 // verified for the requested ref (for example, an unreleased tag or commit SHA).
 type UnverifiedRefError struct {
@@ -132,6 +156,20 @@ func (e *UnverifiedRefError) Error() string {
 		e.Ref,
 		e.Reason,
 	)
+}
+
+// IsMinAgeBlocked reports whether err is a minimum-age policy outcome in which
+// the requested revision cannot be used yet, as opposed to a failure to query
+// GitHub.
+func IsMinAgeBlocked(err error) bool {
+	if _, ok := errors.AsType[*RepoTooNewError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*NoEligibleCommitError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[*ActivityPageLimitError](err)
+	return ok
 }
 
 // Client queries the GitHub REST API for repository, activity, and release metadata.
@@ -315,14 +353,15 @@ func (c *Client) resolveBranchActivity(
 		nextURL = next
 	}
 
-	return Resolution{}, fmt.Errorf(
-		"exceeded %d activity pages for %s/%s ref %q within %s delay window; pass --min-age 0 to override",
-		maxActivityPages,
-		owner,
-		repo,
-		branchRef,
-		FormatAge(minAge),
-	)
+	return Resolution{}, &ActivityPageLimitError{
+		Owner:          owner,
+		Repo:           repo,
+		Ref:            branchRef,
+		Pages:          maxActivityPages,
+		LatestCommit:   state.newestAfter,
+		LatestPushedAt: state.newestTimestamp,
+		MinAge:         minAge,
+	}
 }
 
 func (c *Client) resolveRef(

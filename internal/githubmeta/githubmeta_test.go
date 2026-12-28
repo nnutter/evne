@@ -308,6 +308,12 @@ func TestResolveActivityFailsClosedAtPageCap(t *testing.T) {
 
 	client := newTestClient(srv.URL, now)
 	_, err := client.Resolve(t.Context(), "good", "skills", "", 7*24*time.Hour)
+	var pageLimit *githubmeta.ActivityPageLimitError
+	require.ErrorAs(t, err, &pageLimit)
+	require.NotNil(t, pageLimit)
+	assert.Equal(t, 10, pageLimit.Pages)
+	assert.Equal(t, testSHANew, pageLimit.LatestCommit)
+	assert.Equal(t, now.Add(-1*time.Hour), pageLimit.LatestPushedAt)
 	require.ErrorContains(t, err, "exceeded")
 }
 

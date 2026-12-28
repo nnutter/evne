@@ -2,6 +2,7 @@ package skills_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -99,6 +100,96 @@ func TestAddGitHubDelayPropagatesError(t *testing.T) {
 	assert.Equal(t, "evil", resolver.lastOwner)
 	assert.Equal(t, "fresh-kit", resolver.lastRepo)
 	assert.Equal(t, skills.DefaultMinAge, resolver.lastAge)
+}
+
+func TestSyncUpdateMinAgePolicyBlocksReportDelayedStatus(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		resolverErr error
+		wantErrors  int
+		wantReason  string
+	}{
+		{
+			name: "repo too new",
+			resolverErr: &githubmeta.RepoTooNewError{
+				Owner:  "good",
+				Repo:   "skills",
+				Age:    2 * 24 * time.Hour,
+				MinAge: 7 * 24 * time.Hour,
+			},
+			wantReason: "created 2d ago",
+		},
+		{
+			name: "no eligible commit",
+			resolverErr: &githubmeta.NoEligibleCommitError{
+				Owner:  "good",
+				Repo:   "skills",
+				Ref:    "refs/heads/main",
+				MinAge: 7 * 24 * time.Hour,
+			},
+			wantReason: "no eligible commit",
+		},
+		{
+			name: "activity page limit",
+			resolverErr: &githubmeta.ActivityPageLimitError{
+				Owner:  "good",
+				Repo:   "skills",
+				Ref:    "refs/heads/main",
+				Pages:  10,
+				MinAge: 7 * 24 * time.Hour,
+			},
+			wantReason: "exceeded 10 activity pages",
+		},
+		{
+			name:        "resolver failure",
+			resolverErr: errors.New("github API returned 500"),
+			wantErrors:  1,
+			wantReason:  "github API returned 500",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			baseDir := t.TempDir()
+			paths := skills.Paths{
+				SkillsDir: filepath.Join(baseDir, "skills"),
+				LockPath:  filepath.Join(baseDir, "lock", ".skill-lock.json"),
+			}
+			require.NoError(t, lockfile.Write(paths.LockPath, lockfile.File{
+				Version: lockfile.CurrentVersion,
+				Skills: map[string]lockfile.Entry{
+					"alpha": {
+						Source:     "good/skills",
+						SourceType: "github",
+						SourceURL:  "https://github.com/good/skills.git",
+						Ref:        "refs/heads/main",
+					},
+				},
+			}))
+
+			resolver := &stubResolver{err: tc.resolverErr}
+			report, err := skills.Sync(t.Context(), paths, skills.SyncOptions{
+				Update:   true,
+				MinAge:   skills.DefaultMinAge,
+				Resolver: resolver,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, 1, resolver.calls)
+			if tc.wantErrors > 0 {
+				require.Len(t, report.Errors, tc.wantErrors)
+				assert.ErrorContains(t, report.Errors[0].Err, tc.wantReason)
+				return
+			}
+			assert.Empty(t, report.Errors)
+			require.Len(t, report.Skills, 1)
+			assert.Equal(t, skills.StatusDelayed, report.Skills[0].Status)
+			assert.Contains(t, report.Skills[0].Reason, tc.wantReason)
+			assert.NoDirExists(t, filepath.Join(paths.SkillsDir, "alpha"))
+		})
+	}
 }
 
 func TestSyncUpdateGitHubDelayReportsDelayedStatus(t *testing.T) {

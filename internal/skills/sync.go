@@ -41,7 +41,7 @@ const (
 	StatusRemoved SyncStatus = "removed"
 	// StatusRemovedUpstream indicates a skill was deleted upstream and left locally.
 	StatusRemovedUpstream SyncStatus = "removed-upstream"
-	// StatusDelayed indicates a newer upstream commit is held back by the minimum-age delay.
+	// StatusDelayed indicates an update is held back by the minimum-age delay.
 	StatusDelayed SyncStatus = "delayed"
 	// StatusSkipped indicates a skill or source was skipped because approval was not granted.
 	StatusSkipped SyncStatus = "skipped"
@@ -435,6 +435,10 @@ func checkUpdateBatchPolicy(
 	minAge := effectiveMinAge(entry.Source, opts.MinAge, opts.MinAgeForSource)
 	res, err := resolveGitHubDelay(ctx, opts.Resolver, entry.SourceType, entry.Source, batch.key.ref, minAge)
 	if err != nil {
+		if githubmeta.IsMinAgeBlocked(err) {
+			markBatchDelayed(batch, err.Error(), results)
+			return githubmeta.Resolution{}, minAge, false
+		}
 		*syncErrors = append(*syncErrors, SyncError{
 			Target: batchSourceLabel(batch),
 			Err:    err,
@@ -479,6 +483,16 @@ func markBatchSkipped(batch restoreGroupBatch, reason string, results map[string
 		results[target.name] = SyncSkillResult{
 			Name:   target.name,
 			Status: StatusSkipped,
+			Reason: reason,
+		}
+	}
+}
+
+func markBatchDelayed(batch restoreGroupBatch, reason string, results map[string]SyncSkillResult) {
+	for _, target := range batch.targets {
+		results[target.name] = SyncSkillResult{
+			Name:   target.name,
+			Status: StatusDelayed,
 			Reason: reason,
 		}
 	}
