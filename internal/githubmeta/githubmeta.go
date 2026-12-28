@@ -27,6 +27,7 @@ const (
 	apiVersion       = "2022-11-28"
 	userAgent        = "evne"
 	maxActivityPages = 10
+	maxReleasePages  = 10
 	maxBodyBytes     = 4 * 1024 * 1024
 	httpTimeout      = 30 * time.Second
 	zeroSHA          = "0000000000000000000000000000000000000000"
@@ -114,6 +115,50 @@ func (e *NoEligibleCommitError) Error() string {
 	)
 }
 
+// ActivityPageLimitError reports that scanning branch activity reached the
+// pagination cap before finding a commit older than the minimum-age cutoff.
+type ActivityPageLimitError struct {
+	Owner          string
+	Repo           string
+	Ref            string
+	Pages          int
+	LatestCommit   string
+	LatestPushedAt time.Time
+	MinAge         time.Duration
+}
+
+// Error implements error.
+func (e *ActivityPageLimitError) Error() string {
+	return fmt.Sprintf(
+		"exceeded %d activity pages for %s/%s ref %q within %s delay window; pass --min-age 0 to override",
+		e.Pages,
+		e.Owner,
+		e.Repo,
+		e.Ref,
+		FormatAge(e.MinAge),
+	)
+}
+
+// ReleasePageLimitError reports that scanning published releases reached the
+// pagination cap before finding a release older than the minimum-age cutoff.
+type ReleasePageLimitError struct {
+	Owner  string
+	Repo   string
+	Pages  int
+	MinAge time.Duration
+}
+
+// Error implements error.
+func (e *ReleasePageLimitError) Error() string {
+	return fmt.Sprintf(
+		"exceeded %d release pages for %s/%s within %s delay window; pass --min-age 0 to override",
+		e.Pages,
+		e.Owner,
+		e.Repo,
+		FormatAge(e.MinAge),
+	)
+}
+
 // UnverifiedRefError reports that GitHub server-side timestamps could not be
 // verified for the requested ref (for example, an unreleased tag or commit SHA).
 type UnverifiedRefError struct {
@@ -134,6 +179,23 @@ func (e *UnverifiedRefError) Error() string {
 	)
 }
 
+// IsMinAgeBlocked reports whether err is a minimum-age policy outcome in which
+// the requested revision cannot be used yet, as opposed to a failure to query
+// GitHub.
+func IsMinAgeBlocked(err error) bool {
+	if _, ok := errors.AsType[*RepoTooNewError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*NoEligibleCommitError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*ActivityPageLimitError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[*ReleasePageLimitError](err)
+	return ok
+}
+
 // Client queries the GitHub REST API for repository, activity, and release metadata.
 type Client struct {
 	baseURL    string
@@ -142,25 +204,11 @@ type Client struct {
 	now        func() time.Time
 }
 
-// NewClient constructs a GitHub metadata Client with sensible defaults.
-func NewClient(opts ...Option) *Client {
-	c := &Client{
-		baseURL: DefaultBaseURL,
-		httpClient: &http.Client{
-			Timeout: httpTimeout,
-		},
-		tokenFunc: gitauth.GitHubToken,
-		now:       time.Now,
-	}
-	for _, opt := range opts {
-		opt(c)
-	}
-	return c
-}
-
 // Resolve determines the commit allowed under minAge using GitHub server-side
-// timestamps. When minAge <= 0, no API calls are made and an empty Resolution
-// is returned.
+// timestamps. When the requested ref is the default branch and the repository
+// publishes stable releases, resolution prefers those releases; otherwise it
+// scans branch activity. When minAge <= 0, no API calls are made and an empty
+// Resolution is returned.
 func (c *Client) Resolve(ctx context.Context, owner, repo, ref string, minAge time.Duration) (Resolution, error) {
 	if minAge <= 0 {
 		return Resolution{}, nil
@@ -183,6 +231,15 @@ func (c *Client) Resolve(ctx context.Context, owner, repo, ref string, minAge ti
 			CreatedAt: meta.CreatedAt,
 			Age:       now.Sub(meta.CreatedAt),
 			MinAge:    minAge,
+		}
+	}
+	if isDefaultBranchRef(ref, meta.DefaultBranch) {
+		res, resolved, err := c.resolveReleases(ctx, owner, repo, normalizeBranchRef(ref, meta.DefaultBranch), cutoff, minAge)
+		if err != nil {
+			return Resolution{}, err
+		}
+		if resolved {
+			return res, nil
 		}
 	}
 	if isOlderOrEqualCutoff(meta.PushedAt, cutoff) {
@@ -235,6 +292,28 @@ func (c *Client) fetchActivityPage(ctx context.Context, rawURL string) ([]activi
 	return entries, nextURL, nil
 }
 
+func (c *Client) fetchReleasesPage(ctx context.Context, rawURL string) ([]releaseMeta, string, error) {
+	resp, err := c.doGet(ctx, rawURL)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", formatHTTPError(rawURL, resp.StatusCode)
+	}
+
+	var releases []releaseMeta
+	if err := decodeJSON(resp.Body, &releases); err != nil {
+		return nil, "", fmt.Errorf("decode github releases response: %w", err)
+	}
+	nextURL, err := parseNextLink(resp.Header.Get("Link"), c.baseURL)
+	if err != nil {
+		return nil, "", err
+	}
+	return releases, nextURL, nil
+}
+
 func (c *Client) fetchRepo(ctx context.Context, owner, repo string) (repoMeta, error) {
 	endpoint := c.repoURL(owner, repo)
 	resp, err := c.doGet(ctx, endpoint)
@@ -269,6 +348,33 @@ func (c *Client) headBranchExists(ctx context.Context, owner, repo, ref string) 
 		return false, nil
 	}
 	return false, formatHTTPError(endpoint, resp.StatusCode)
+}
+
+func (c *Client) releaseResolution(
+	ctx context.Context,
+	owner, repo string,
+	selected, latest releaseMeta,
+) (Resolution, bool, error) {
+	commit, err := c.resolveReleaseCommit(ctx, owner, repo, selected)
+	if err != nil {
+		return Resolution{}, false, err
+	}
+	res := Resolution{
+		Commit:         commit,
+		LatestCommit:   commit,
+		LatestPushedAt: releaseTimestamp(selected),
+	}
+	if !releaseTimestamp(latest).After(releaseTimestamp(selected)) {
+		return res, true, nil
+	}
+	latestCommit, err := c.resolveReleaseCommit(ctx, owner, repo, latest)
+	if err != nil {
+		return Resolution{}, false, err
+	}
+	res.LatestCommit = latestCommit
+	res.LatestPushedAt = releaseTimestamp(latest)
+	res.Delayed = true
+	return res, true, nil
 }
 
 func (c *Client) repoURL(owner, repo string) string {
@@ -315,14 +421,15 @@ func (c *Client) resolveBranchActivity(
 		nextURL = next
 	}
 
-	return Resolution{}, fmt.Errorf(
-		"exceeded %d activity pages for %s/%s ref %q within %s delay window; pass --min-age 0 to override",
-		maxActivityPages,
-		owner,
-		repo,
-		branchRef,
-		FormatAge(minAge),
-	)
+	return Resolution{}, &ActivityPageLimitError{
+		Owner:          owner,
+		Repo:           repo,
+		Ref:            branchRef,
+		Pages:          maxActivityPages,
+		LatestCommit:   state.newestAfter,
+		LatestPushedAt: state.newestTimestamp,
+		MinAge:         minAge,
+	}
 }
 
 func (c *Client) resolveRef(
@@ -354,6 +461,59 @@ func (c *Client) resolveRef(
 	return c.resolveAmbiguousRef(ctx, owner, repo, ref, cutoff, minAge)
 }
 
+func (c *Client) resolveReleaseCommit(ctx context.Context, owner, repo string, rel releaseMeta) (string, error) {
+	if isFullCommitSHA(rel.TargetCommitish) {
+		return rel.TargetCommitish, nil
+	}
+	if rel.TagName == "" {
+		return "", fmt.Errorf("github release for %s/%s missing tag_name", owner, repo)
+	}
+	endpoint := c.repoURL(owner, repo) + "/commits/" + url.PathEscape(rel.TagName)
+	resp, err := c.doGet(ctx, endpoint)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", formatHTTPError(endpoint, resp.StatusCode)
+	}
+	var meta commitMeta
+	if err := decodeJSON(resp.Body, &meta); err != nil {
+		return "", fmt.Errorf("decode github commit response: %w", err)
+	}
+	if meta.SHA == "" {
+		return "", fmt.Errorf("github commit %s for %s/%s missing sha", rel.TagName, owner, repo)
+	}
+	return meta.SHA, nil
+}
+
+func (c *Client) resolveReleases(
+	ctx context.Context,
+	owner, repo, branchRef string,
+	cutoff time.Time,
+	minAge time.Duration,
+) (Resolution, bool, error) {
+	nextURL := c.repoURL(owner, repo) + "/releases?per_page=100"
+	var scan releaseScan
+	for pages := 1; ; pages++ {
+		next, err := c.scanReleasePage(ctx, nextURL, owner, repo, cutoff, &scan)
+		if err != nil {
+			return Resolution{}, false, err
+		}
+		if scan.hasSelected {
+			return c.releaseResolution(ctx, owner, repo, scan.selected, scan.latest)
+		}
+		if next == "" {
+			return finishReleaseScan(owner, repo, branchRef, minAge, scan)
+		}
+		if pages >= maxReleasePages {
+			return pageLimitedReleaseScan(owner, repo, minAge, pages, scan)
+		}
+		nextURL = next
+	}
+}
+
 func (c *Client) resolveTagRelease(
 	ctx context.Context,
 	owner, repo, tag string,
@@ -383,10 +543,7 @@ func (c *Client) resolveTagRelease(
 	if err := decodeJSON(resp.Body, &rel); err != nil {
 		return Resolution{}, fmt.Errorf("decode github release metadata: %w", err)
 	}
-	ts := rel.PublishedAt
-	if ts.IsZero() {
-		ts = rel.CreatedAt
-	}
+	ts := releaseTimestamp(rel)
 	if ts.IsZero() {
 		return Resolution{}, &UnverifiedRefError{
 			Owner:  owner,
@@ -407,6 +564,123 @@ func (c *Client) resolveTagRelease(
 	return Resolution{}, nil
 }
 
+func (c *Client) scanReleasePage(
+	ctx context.Context,
+	rawURL, owner, repo string,
+	cutoff time.Time,
+	scan *releaseScan,
+) (string, error) {
+	releases, next, err := c.fetchReleasesPage(ctx, rawURL)
+	if err != nil {
+		return "", err
+	}
+	stable, err := stableReleases(releases, owner, repo)
+	if err != nil {
+		return "", err
+	}
+	scan.observe(stable, cutoff)
+	return next, nil
+}
+
+// NewClient constructs a GitHub metadata Client with sensible defaults.
+func NewClient(opts ...Option) *Client {
+	c := &Client{
+		baseURL: DefaultBaseURL,
+		httpClient: &http.Client{
+			Timeout: httpTimeout,
+		},
+		tokenFunc: gitauth.GitHubToken,
+		now:       time.Now,
+	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
+}
+
+func stableReleases(releases []releaseMeta, owner, repo string) ([]releaseMeta, error) {
+	stable := make([]releaseMeta, 0, len(releases))
+	for _, rel := range releases {
+		if !isPublishedStableRelease(rel) {
+			continue
+		}
+		if releaseTimestamp(rel).IsZero() {
+			return nil, &UnverifiedRefError{
+				Owner:  owner,
+				Repo:   repo,
+				Ref:    rel.TagName,
+				Reason: "GitHub Release has no published_at or created_at timestamp",
+			}
+		}
+		stable = append(stable, rel)
+	}
+	return stable, nil
+}
+
+func isPublishedStableRelease(rel releaseMeta) bool {
+	if rel.Draft {
+		return false
+	}
+	return !rel.Prerelease
+}
+
+func finishReleaseScan(
+	owner, repo, branchRef string,
+	minAge time.Duration,
+	scan releaseScan,
+) (Resolution, bool, error) {
+	if !scan.hasLatest {
+		return Resolution{}, false, nil
+	}
+	return Resolution{}, true, &NoEligibleCommitError{
+		Owner:          owner,
+		Repo:           repo,
+		Ref:            branchRef,
+		LatestPushedAt: releaseTimestamp(scan.latest),
+		MinAge:         minAge,
+	}
+}
+
+func pageLimitedReleaseScan(
+	owner, repo string,
+	minAge time.Duration,
+	pages int,
+	scan releaseScan,
+) (Resolution, bool, error) {
+	if !scan.hasLatest {
+		return Resolution{}, false, nil
+	}
+	return Resolution{}, true, &ReleasePageLimitError{
+		Owner:  owner,
+		Repo:   repo,
+		Pages:  pages,
+		MinAge: minAge,
+	}
+}
+
+func isDefaultBranchRef(ref, defaultBranch string) bool {
+	if defaultBranch == "" {
+		return false
+	}
+	if ref == "" {
+		return true
+	}
+	if ref == defaultBranch {
+		return true
+	}
+	return ref == "refs/heads/"+defaultBranch
+}
+
+func normalizeBranchRef(ref, defaultBranch string) string {
+	if strings.HasPrefix(ref, "refs/heads/") {
+		return ref
+	}
+	if ref == "" {
+		return "refs/heads/" + defaultBranch
+	}
+	return "refs/heads/" + ref
+}
+
 type repoMeta struct {
 	CreatedAt     time.Time `json:"created_at"`
 	PushedAt      time.Time `json:"pushed_at"`
@@ -421,8 +695,49 @@ type activityEntry struct {
 }
 
 type releaseMeta struct {
-	PublishedAt time.Time `json:"published_at"`
-	CreatedAt   time.Time `json:"created_at"`
+	TagName         string    `json:"tag_name"`
+	TargetCommitish string    `json:"target_commitish"`
+	Draft           bool      `json:"draft"`
+	Prerelease      bool      `json:"prerelease"`
+	PublishedAt     time.Time `json:"published_at"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+func releaseTimestamp(rel releaseMeta) time.Time {
+	if !rel.PublishedAt.IsZero() {
+		return rel.PublishedAt
+	}
+	return rel.CreatedAt
+}
+
+type commitMeta struct {
+	SHA string `json:"sha"`
+}
+
+type releaseScan struct {
+	latest      releaseMeta
+	hasLatest   bool
+	selected    releaseMeta
+	hasSelected bool
+}
+
+func (s *releaseScan) observe(stable []releaseMeta, cutoff time.Time) {
+	if !s.hasLatest {
+		if len(stable) == 0 {
+			return
+		}
+		s.latest = stable[0]
+		s.hasLatest = true
+	}
+	for _, rel := range stable {
+		if s.hasSelected {
+			return
+		}
+		if !releaseTimestamp(rel).After(cutoff) {
+			s.selected = rel
+			s.hasSelected = true
+		}
+	}
 }
 
 type activityScan struct {

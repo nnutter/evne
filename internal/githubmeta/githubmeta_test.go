@@ -99,12 +99,18 @@ func TestResolveFastPathWhenRepoPushedBeforeCutoff(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		assert.Equal(t, "/repos/good/skills", r.URL.Path)
-		writeJSON(t, w, map[string]any{
-			"created_at":     now.Add(-365 * 24 * time.Hour).Format(time.RFC3339),
-			"pushed_at":      now.Add(-10 * 24 * time.Hour).Format(time.RFC3339),
-			"default_branch": "main",
-		})
+		switch r.URL.Path {
+		case "/repos/good/skills":
+			writeJSON(t, w, map[string]any{
+				"created_at":     now.Add(-365 * 24 * time.Hour).Format(time.RFC3339),
+				"pushed_at":      now.Add(-10 * 24 * time.Hour).Format(time.RFC3339),
+				"default_branch": "main",
+			})
+		case "/repos/good/skills/releases":
+			writeJSON(t, w, []map[string]any{})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}))
 	t.Cleanup(srv.Close)
 
@@ -113,7 +119,7 @@ func TestResolveFastPathWhenRepoPushedBeforeCutoff(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, res.Delayed)
 	assert.Empty(t, res.Commit)
-	assert.Equal(t, int32(1), calls.Load())
+	assert.Equal(t, int32(2), calls.Load())
 }
 
 const (
@@ -121,6 +127,215 @@ const (
 	testSHAMid = "2222222222222222222222222222222222222222"
 	testSHANew = "3333333333333333333333333333333333333333"
 )
+
+func TestResolveDefaultBranchPrefersPublishedStableReleases(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	var activityCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/good/skills":
+			writeJSON(t, w, map[string]any{
+				"created_at":     now.Add(-90 * 24 * time.Hour).Format(time.RFC3339),
+				"pushed_at":      now.Add(-1 * time.Hour).Format(time.RFC3339),
+				"default_branch": "main",
+			})
+		case "/repos/good/skills/releases":
+			writeJSON(t, w, []map[string]any{
+				{"tag_name": "v3.0.0", "target_commitish": testSHANew, "published_at": now.Add(-24 * time.Hour).Format(time.RFC3339)},
+				{"tag_name": "canary.2", "target_commitish": "main", "prerelease": true, "published_at": now.Add(-2 * time.Hour).Format(time.RFC3339)},
+				{"tag_name": "v2.0.0", "target_commitish": testSHAMid, "published_at": now.Add(-8 * 24 * time.Hour).Format(time.RFC3339)},
+				{"tag_name": "v1.0.0", "target_commitish": testSHAOld, "published_at": now.Add(-30 * 24 * time.Hour).Format(time.RFC3339)},
+			})
+		case "/repos/good/skills/activity":
+			activityCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newTestClient(srv.URL, now)
+	res, err := client.Resolve(t.Context(), "good", "skills", "", 7*24*time.Hour)
+	require.NoError(t, err)
+	assert.True(t, res.Delayed)
+	assert.Equal(t, testSHAMid, res.Commit)
+	assert.Equal(t, testSHANew, res.LatestCommit)
+	assert.Equal(t, now.Add(-24*time.Hour), res.LatestPushedAt)
+	assert.Zero(t, activityCalls.Load())
+}
+
+func TestResolveDefaultBranchReleaseResolvesCommitByTag(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/good/skills":
+			writeJSON(t, w, map[string]any{
+				"created_at":     now.Add(-90 * 24 * time.Hour).Format(time.RFC3339),
+				"pushed_at":      now.Add(-1 * time.Hour).Format(time.RFC3339),
+				"default_branch": "main",
+			})
+		case "/repos/good/skills/releases":
+			writeJSON(t, w, []map[string]any{
+				{"tag_name": "v1.0.0", "target_commitish": "main", "published_at": now.Add(-8 * 24 * time.Hour).Format(time.RFC3339)},
+			})
+		case "/repos/good/skills/commits/v1.0.0":
+			writeJSON(t, w, map[string]any{"sha": testSHAOld})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newTestClient(srv.URL, now)
+	res, err := client.Resolve(t.Context(), "good", "skills", "", 7*24*time.Hour)
+	require.NoError(t, err)
+	assert.False(t, res.Delayed)
+	assert.Equal(t, testSHAOld, res.Commit)
+	assert.Equal(t, now.Add(-8*24*time.Hour), res.LatestPushedAt)
+}
+
+func TestResolveDefaultBranchReleaseWithoutEligibleReleaseBlocks(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/good/skills":
+			writeJSON(t, w, map[string]any{
+				"created_at":     now.Add(-90 * 24 * time.Hour).Format(time.RFC3339),
+				"pushed_at":      now.Add(-1 * time.Hour).Format(time.RFC3339),
+				"default_branch": "main",
+			})
+		case "/repos/good/skills/releases":
+			writeJSON(t, w, []map[string]any{
+				{"tag_name": "v2.0.0", "target_commitish": testSHANew, "published_at": now.Add(-24 * time.Hour).Format(time.RFC3339)},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newTestClient(srv.URL, now)
+	_, err := client.Resolve(t.Context(), "good", "skills", "", 7*24*time.Hour)
+	var noEligible *githubmeta.NoEligibleCommitError
+	require.ErrorAs(t, err, &noEligible)
+	assert.True(t, githubmeta.IsMinAgeBlocked(err))
+}
+
+func TestResolveDefaultBranchWithoutStableReleasesFallsBackToActivity(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	var activityCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/good/skills":
+			writeJSON(t, w, map[string]any{
+				"created_at":     now.Add(-90 * 24 * time.Hour).Format(time.RFC3339),
+				"pushed_at":      now.Add(-1 * time.Hour).Format(time.RFC3339),
+				"default_branch": "main",
+			})
+		case "/repos/good/skills/releases":
+			writeJSON(t, w, []map[string]any{
+				{"tag_name": "canary", "target_commitish": "main", "prerelease": true, "published_at": now.Add(-1 * time.Hour).Format(time.RFC3339)},
+				{"tag_name": "draft", "target_commitish": testSHANew, "draft": true, "published_at": now.Add(-2 * time.Hour).Format(time.RFC3339)},
+			})
+		case "/repos/good/skills/activity":
+			activityCalls.Add(1)
+			writeJSON(t, w, []map[string]any{
+				{"before": testSHAMid, "after": testSHANew, "timestamp": now.Add(-2 * time.Hour).Format(time.RFC3339), "activity_type": "push"},
+				{"before": testSHAOld, "after": testSHAMid, "timestamp": now.Add(-8 * 24 * time.Hour).Format(time.RFC3339), "activity_type": "push"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newTestClient(srv.URL, now)
+	res, err := client.Resolve(t.Context(), "good", "skills", "", 7*24*time.Hour)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), activityCalls.Load())
+	assert.True(t, res.Delayed)
+	assert.Equal(t, testSHAMid, res.Commit)
+}
+
+func TestResolveReleaseListFollowsPagination(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/good/skills":
+			writeJSON(t, w, map[string]any{
+				"created_at":     now.Add(-90 * 24 * time.Hour).Format(time.RFC3339),
+				"pushed_at":      now.Add(-1 * time.Hour).Format(time.RFC3339),
+				"default_branch": "main",
+			})
+		case "/repos/good/skills/releases":
+			if r.URL.Query().Get("after") == "page2" {
+				writeJSON(t, w, []map[string]any{
+					{"tag_name": "v1.0.0", "target_commitish": testSHAOld, "published_at": now.Add(-8 * 24 * time.Hour).Format(time.RFC3339)},
+				})
+				return
+			}
+			w.Header().Set("Link", `<`+srv.URL+`/repos/good/skills/releases?after=page2>; rel="next"`)
+			writeJSON(t, w, []map[string]any{
+				{"tag_name": "v2.0.0", "target_commitish": testSHANew, "published_at": now.Add(-24 * time.Hour).Format(time.RFC3339)},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newTestClient(srv.URL, now)
+	res, err := client.Resolve(t.Context(), "good", "skills", "", 7*24*time.Hour)
+	require.NoError(t, err)
+	assert.True(t, res.Delayed)
+	assert.Equal(t, testSHAOld, res.Commit)
+	assert.Equal(t, testSHANew, res.LatestCommit)
+}
+
+func TestResolveReleaseListFailsClosedAtPageCap(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/good/skills":
+			writeJSON(t, w, map[string]any{
+				"created_at":     now.Add(-90 * 24 * time.Hour).Format(time.RFC3339),
+				"pushed_at":      now.Add(-1 * time.Hour).Format(time.RFC3339),
+				"default_branch": "main",
+			})
+		case "/repos/good/skills/releases":
+			w.Header().Set("Link", `<`+srv.URL+`/repos/good/skills/releases?after=next>; rel="next"`)
+			writeJSON(t, w, []map[string]any{
+				{"tag_name": "v2.0.0", "target_commitish": testSHANew, "published_at": now.Add(-24 * time.Hour).Format(time.RFC3339)},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newTestClient(srv.URL, now)
+	_, err := client.Resolve(t.Context(), "good", "skills", "", 7*24*time.Hour)
+	var pageLimit *githubmeta.ReleasePageLimitError
+	require.ErrorAs(t, err, &pageLimit)
+	require.NotNil(t, pageLimit)
+	assert.Equal(t, 10, pageLimit.Pages)
+	assert.True(t, githubmeta.IsMinAgeBlocked(err))
+}
 
 func TestResolveBranchActivityDelaysRecentPushesAndForcePushes(t *testing.T) {
 	t.Parallel()
@@ -134,6 +349,8 @@ func TestResolveBranchActivityDelaysRecentPushesAndForcePushes(t *testing.T) {
 				"pushed_at":      now.Add(-2 * time.Hour).Format(time.RFC3339),
 				"default_branch": "main",
 			})
+		case "/repos/good/skills/releases":
+			writeJSON(t, w, []map[string]any{})
 		case "/repos/good/skills/activity":
 			assert.Equal(t, "refs/heads/main", r.URL.Query().Get("ref"))
 			writeJSON(t, w, []map[string]any{
@@ -168,6 +385,8 @@ func TestResolveBranchActivityAllowsTipWhenOtherBranchPushed(t *testing.T) {
 				"pushed_at":      now.Add(-2 * time.Hour).Format(time.RFC3339),
 				"default_branch": "main",
 			})
+		case "/repos/good/skills/releases":
+			writeJSON(t, w, []map[string]any{})
 		case "/repos/good/skills/activity":
 			writeJSON(t, w, []map[string]any{
 				{"before": testSHAOld, "after": testSHAMid, "timestamp": now.Add(-10 * 24 * time.Hour).Format(time.RFC3339), "activity_type": "push"},
@@ -228,6 +447,8 @@ func TestResolveActivityFollowsSameOriginPagination(t *testing.T) {
 				"pushed_at":      now.Add(-1 * time.Hour).Format(time.RFC3339),
 				"default_branch": "main",
 			})
+		case "/repos/good/skills/releases":
+			writeJSON(t, w, []map[string]any{})
 		case "/repos/good/skills/activity":
 			if r.URL.Query().Get("after") == "page2" {
 				writeJSON(t, w, []map[string]any{
@@ -266,6 +487,8 @@ func TestResolveActivityRejectsCrossOriginLink(t *testing.T) {
 				"pushed_at":      now.Add(-1 * time.Hour).Format(time.RFC3339),
 				"default_branch": "main",
 			})
+		case "/repos/good/skills/releases":
+			writeJSON(t, w, []map[string]any{})
 		case "/repos/good/skills/activity":
 			w.Header().Set("Link", `<https://evil.example/activity?after=2>; rel="next"`)
 			writeJSON(t, w, []map[string]any{
@@ -295,6 +518,8 @@ func TestResolveActivityFailsClosedAtPageCap(t *testing.T) {
 				"pushed_at":      now.Add(-1 * time.Hour).Format(time.RFC3339),
 				"default_branch": "main",
 			})
+		case "/repos/good/skills/releases":
+			writeJSON(t, w, []map[string]any{})
 		case "/repos/good/skills/activity":
 			w.Header().Set("Link", `<`+srv.URL+`/repos/good/skills/activity?after=next>; rel="next"`)
 			writeJSON(t, w, []map[string]any{
@@ -308,6 +533,12 @@ func TestResolveActivityFailsClosedAtPageCap(t *testing.T) {
 
 	client := newTestClient(srv.URL, now)
 	_, err := client.Resolve(t.Context(), "good", "skills", "", 7*24*time.Hour)
+	var pageLimit *githubmeta.ActivityPageLimitError
+	require.ErrorAs(t, err, &pageLimit)
+	require.NotNil(t, pageLimit)
+	assert.Equal(t, 10, pageLimit.Pages)
+	assert.Equal(t, testSHANew, pageLimit.LatestCommit)
+	assert.Equal(t, now.Add(-1*time.Hour), pageLimit.LatestPushedAt)
 	require.ErrorContains(t, err, "exceeded")
 }
 
