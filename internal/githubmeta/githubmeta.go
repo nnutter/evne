@@ -422,10 +422,7 @@ func (c *Client) resolveTagRelease(
 	if err := decodeJSON(resp.Body, &rel); err != nil {
 		return Resolution{}, fmt.Errorf("decode github release metadata: %w", err)
 	}
-	ts := rel.PublishedAt
-	if ts.IsZero() {
-		ts = rel.CreatedAt
-	}
+	ts := releaseTimestamp(rel)
 	if ts.IsZero() {
 		return Resolution{}, &UnverifiedRefError{
 			Owner:  owner,
@@ -462,6 +459,13 @@ type activityEntry struct {
 type releaseMeta struct {
 	PublishedAt time.Time `json:"published_at"`
 	CreatedAt   time.Time `json:"created_at"`
+}
+
+func releaseTimestamp(rel releaseMeta) time.Time {
+	if !rel.PublishedAt.IsZero() {
+		return rel.PublishedAt
+	}
+	return rel.CreatedAt
 }
 
 type activityScan struct {
