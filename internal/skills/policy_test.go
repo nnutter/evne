@@ -143,6 +143,16 @@ func TestSyncUpdateMinAgePolicyBlocksReportDelayedStatus(t *testing.T) {
 			wantReason: "exceeded 10 activity pages",
 		},
 		{
+			name: "release page limit",
+			resolverErr: &githubmeta.ReleasePageLimitError{
+				Owner:  "good",
+				Repo:   "skills",
+				Pages:  10,
+				MinAge: 7 * 24 * time.Hour,
+			},
+			wantReason: "exceeded 10 release pages",
+		},
+		{
 			name:        "resolver failure",
 			resolverErr: errors.New("github API returned 500"),
 			wantErrors:  1,
