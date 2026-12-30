@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -49,6 +51,7 @@ type InstalledSkill struct {
 
 // AddOptions configures Add behavior.
 type AddOptions struct {
+	Skills                      []string
 	MinAge                      time.Duration
 	MinAgeForSource             func(source string) time.Duration
 	AllowNonGitHub              bool
@@ -122,6 +125,42 @@ func Add(ctx context.Context, rawSource string, paths Paths, opts AddOptions) ([
 	return installed, nil
 }
 
+func selectFetchedSkills(fetched []gitfetch.Skill, requested []string) ([]gitfetch.Skill, error) {
+	if len(requested) == 0 {
+		return fetched, nil
+	}
+
+	wanted := make(map[string]struct{}, len(requested))
+	for _, rawName := range requested {
+		name := strings.TrimSpace(rawName)
+		if err := validateSkillName(name); err != nil {
+			return nil, err
+		}
+		wanted[name] = struct{}{}
+	}
+
+	selected := make([]gitfetch.Skill, 0, len(wanted))
+	for _, sk := range fetched {
+		if _, ok := wanted[sk.Name]; !ok {
+			continue
+		}
+		selected = append(selected, sk)
+		delete(wanted, sk.Name)
+	}
+	if len(wanted) > 0 {
+		available := make([]string, 0, len(fetched))
+		for _, sk := range fetched {
+			available = append(available, sk.Name)
+		}
+		return nil, fmt.Errorf(
+			"skill(s) not found: %s (available: %s)",
+			strings.Join(slices.Sorted(maps.Keys(wanted)), ", "),
+			strings.Join(available, ", "),
+		)
+	}
+	return selected, nil
+}
+
 func checkExtraFilesApproval(
 	skillName, sourceLabel, action string,
 	changes []ExtraFileChange,
@@ -187,6 +226,10 @@ func fetchForAdd(ctx context.Context, rawSource string, spec source.Spec, opts A
 			)
 		}
 		return nil, fmt.Errorf("no skills found in %q", rawSource)
+	}
+	fetched, err = selectFetchedSkills(fetched, opts.Skills)
+	if err != nil {
+		return nil, fmt.Errorf("select skills from %q: %w", rawSource, err)
 	}
 	return fetched, nil
 }
