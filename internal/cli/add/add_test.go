@@ -14,6 +14,64 @@ import (
 	"github.com/nnutter/evne/internal/cli"
 )
 
+func TestAddCommandInstallsOnlyRequestedSkill(t *testing.T) {
+	home := t.TempDir()
+	stateHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	workDir := t.TempDir()
+	runGit(t, workDir, "init", "-q", "-b", "main")
+	runGit(t, workDir, "config", "user.name", "Test User")
+	runGit(t, workDir, "config", "user.email", "test@example.com")
+	cleanSkill := filepath.Join(workDir, "skills", "clean", "SKILL.md")
+	scriptSkill := filepath.Join(workDir, "skills", "script", "SKILL.md")
+	scriptFile := filepath.Join(workDir, "skills", "script", "run.mjs")
+	require.NoError(t, os.MkdirAll(filepath.Dir(cleanSkill), 0o750))
+	require.NoError(t, os.MkdirAll(filepath.Dir(scriptSkill), 0o750))
+	require.NoError(t, os.WriteFile(cleanSkill, []byte("---\nname: clean\n---\n# Clean\n"), 0o600))
+	require.NoError(t, os.WriteFile(scriptSkill, []byte("---\nname: script\n---\n# Script\n"), 0o600))
+	require.NoError(t, os.WriteFile(scriptFile, []byte("console.log('hi')\n"), 0o600))
+	runGit(t, workDir, "add", ".")
+	runGit(t, workDir, "commit", "-q", "-m", "Add skills")
+	bareDir := filepath.Join(t.TempDir(), "demo.git")
+	runGit(t, workDir, "clone", "-q", "--bare", workDir, bareDir)
+
+	// Selecting clean avoids extra-file approval for the unselected script skill.
+	var stdout, stderr bytes.Buffer
+	cmd := cli.New("v0.1.0")
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"add", "--allow-non-github", "--skill", "clean", "file://" + bareDir})
+
+	require.NoError(t, cmd.ExecuteContext(t.Context()))
+	assert.Contains(t, stdout.String(), "Installed clean")
+	assert.NotContains(t, stdout.String(), "script")
+	assert.Empty(t, stderr.String())
+	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "clean", "SKILL.md"))
+	assert.NoDirExists(t, filepath.Join(home, ".agents", "skills", "script"))
+
+	// Repeatable --skill selects multiple skills.
+	bothCmd := cli.New("v0.1.0")
+	bothCmd.SetOut(new(bytes.Buffer))
+	bothCmd.SetErr(new(bytes.Buffer))
+	bothCmd.SetArgs([]string{
+		"add", "--allow-non-github", "--allow-extra-files",
+		"--skill", "clean", "--skill", "script", "file://" + bareDir,
+	})
+	require.NoError(t, bothCmd.ExecuteContext(t.Context()))
+	assert.FileExists(t, filepath.Join(home, ".agents", "skills", "script", "run.mjs"))
+
+	// Unknown selected skills fail without installing anything.
+	missingCmd := cli.New("v0.1.0")
+	missingCmd.SetOut(new(bytes.Buffer))
+	missingCmd.SetErr(new(bytes.Buffer))
+	missingCmd.SetArgs([]string{"add", "--allow-non-github", "--skill", "missing", "file://" + bareDir})
+	err := missingCmd.ExecuteContext(t.Context())
+	require.ErrorContains(t, err, "missing")
+}
+
 func TestAddCommandRequiresSourceArg(t *testing.T) {
 	t.Parallel()
 

@@ -15,6 +15,92 @@ import (
 	"github.com/nnutter/evne/internal/treehash"
 )
 
+func TestAddInstallsOnlyRequestedSkills(t *testing.T) {
+	t.Parallel()
+
+	repoURL := createBareRepo(t, map[string]string{
+		"skills/clean/SKILL.md":  "---\nname: clean\n---\n# Clean\n",
+		"skills/script/SKILL.md": "---\nname: script\n---\n# Script\n",
+		"skills/script/run.mjs":  "console.log('hi')\n",
+	})
+	paths := skills.Paths{
+		SkillsDir: filepath.Join(t.TempDir(), ".agents", "skills"),
+		LockPath:  filepath.Join(t.TempDir(), "state", "skills", ".skill-lock.json"),
+	}
+
+	var prompted []string
+	installed, err := skills.Add(t.Context(), repoURL, paths, skills.AddOptions{
+		AllowNonGitHub: true,
+		Skills:         []string{"script"},
+		ApproveExtraFiles: func(req skills.ExtraFilesRequest) (bool, error) {
+			prompted = append(prompted, req.SkillName)
+			return true, nil
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, installed, 1)
+	assert.Equal(t, "script", installed[0].Name)
+	assert.Equal(t, []string{"script"}, prompted)
+	assert.FileExists(t, filepath.Join(paths.SkillsDir, "script", "run.mjs"))
+	assert.NoDirExists(t, filepath.Join(paths.SkillsDir, "clean"))
+
+	lock, err := lockfile.Read(paths.LockPath)
+	require.NoError(t, err)
+	assert.Contains(t, lock.Skills, "script")
+	assert.NotContains(t, lock.Skills, "clean")
+}
+
+func TestAddRequestedSkillSkipsUnselectedExtraFileApproval(t *testing.T) {
+	t.Parallel()
+
+	repoURL := createBareRepo(t, map[string]string{
+		"skills/clean/SKILL.md":  "---\nname: clean\n---\n# Clean\n",
+		"skills/script/SKILL.md": "---\nname: script\n---\n# Script\n",
+		"skills/script/run.mjs":  "console.log('hi')\n",
+	})
+	paths := skills.Paths{
+		SkillsDir: filepath.Join(t.TempDir(), ".agents", "skills"),
+		LockPath:  filepath.Join(t.TempDir(), "state", "skills", ".skill-lock.json"),
+	}
+
+	prompted := false
+	installed, err := skills.Add(t.Context(), repoURL, paths, skills.AddOptions{
+		AllowNonGitHub: true,
+		Skills:         []string{"clean"},
+		ApproveExtraFiles: func(_ skills.ExtraFilesRequest) (bool, error) {
+			prompted = true
+			return false, nil
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, installed, 1)
+	assert.Equal(t, "clean", installed[0].Name)
+	assert.False(t, prompted)
+	assert.NoDirExists(t, filepath.Join(paths.SkillsDir, "script"))
+}
+
+func TestAddRejectsUnknownRequestedSkill(t *testing.T) {
+	t.Parallel()
+
+	repoURL := createBareRepo(t, map[string]string{
+		"skills/alpha/SKILL.md": "---\nname: alpha\n---\n# Alpha\n",
+		"skills/beta/SKILL.md":  "---\nname: beta\n---\n# Beta\n",
+	})
+	paths := skills.Paths{
+		SkillsDir: filepath.Join(t.TempDir(), ".agents", "skills"),
+		LockPath:  filepath.Join(t.TempDir(), "state", "skills", ".skill-lock.json"),
+	}
+
+	_, err := skills.Add(t.Context(), repoURL, paths, skills.AddOptions{
+		AllowNonGitHub: true,
+		Skills:         []string{"beta", "missing"},
+	})
+	require.ErrorContains(t, err, "missing")
+	require.ErrorContains(t, err, "available: alpha, beta")
+	assert.NoDirExists(t, filepath.Join(paths.SkillsDir, "alpha"))
+	assert.NoDirExists(t, filepath.Join(paths.SkillsDir, "beta"))
+}
+
 func TestAddInstallsSkillsAndWritesLockFile(t *testing.T) {
 	t.Parallel()
 

@@ -22,6 +22,7 @@ func NewCommand() *cobra.Command {
 		RunE:  runAdd,
 	}
 	cmd.Flags().String("min-age", "7d", "Minimum age for GitHub repositories and commits (e.g. 7d, 24h, 0 to disable)")
+	cmd.Flags().StringSlice("skill", nil, "Install only the named skill (repeatable)")
 	cmd.Flags().Bool("allow-non-github", false, "Allow installing from non-GitHub sources without interactive approval")
 	cmd.Flags().Bool("allow-extra-files", false, "Allow installing skills with files beyond SKILL.md without interactive approval")
 	return cmd
@@ -29,6 +30,10 @@ func NewCommand() *cobra.Command {
 
 func runAdd(cmd *cobra.Command, args []string) error {
 	minAge, minAgeForSource, extraFilesExcludedForSource, err := resolveAddPolicy(cmd)
+	if err != nil {
+		return err
+	}
+	skillNames, err := cmd.Flags().GetStringSlice("skill")
 	if err != nil {
 		return err
 	}
@@ -45,6 +50,7 @@ func runAdd(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	installed, err := skills.Add(cmd.Context(), args[0], paths, skills.AddOptions{
+		Skills:                      skillNames,
 		MinAge:                      minAge,
 		MinAgeForSource:             minAgeForSource,
 		AllowNonGitHub:              allowNonGitHub,
